@@ -95,6 +95,43 @@ python3 src/memory_ui.py
 
 ---
 
+## 选配本地小模型：离线补线索与摘要（可选）
+
+> **先说明**：本仓库**不会**自动下载任何模型，**不装小模型也能 100% 正常使用**全部核心能力（热/温/冷时期分层、主模型决定账本与自动读存均零依赖；未启用小模型时，温记忆会自动回退为围绕命中词截取的 240 字原文）。
+
+如果你希望在闲时用本机小模型离线给历史对话补全「指代线索」（把“它/这个”还原成明确名词）和「80 字温记忆摘要」，可按电脑平台参考以下方式：
+
+### 1. Apple Silicon Mac（M1 / M2 / M3 / M4，支持 MLX）
+
+```bash
+# 安装 MLX 推理框架与下载工具
+pip3 install mlx-lm huggingface_hub
+
+# 下载 4-bit 量化千问 1.5B 到本地文件夹（约 839 MB，仅需下载一次）
+huggingface-cli download mlx-community/Qwen2.5-1.5B-Instruct-4bit \
+  --local-dir ./models/qwen2.5-1.5b-4bit
+
+# 对目标项目的本地记忆库增量补全线索与摘要（仅处理新增轮次，不改动原话）
+MEMORY_PROJECT_ROOT=/path/to/your-project \
+MEMORY_DATA_DIR=/path/to/your-project/.local-memory \
+python3 src/enrich.py --run --model ./models/qwen2.5-1.5b-4bit
+```
+
+查看索引与补全覆盖进度：
+
+```bash
+MEMORY_DATA_DIR=/path/to/your-project/.local-memory python3 src/enrich.py --status
+```
+
+### 2. Windows / Intel Mac / Linux
+
+- `mlx-lm` 仅支持苹果 M 系列芯片；在 Windows / Intel Mac / Linux 上**直接使用默认纯标准库模式即可**（同样具备 ~98% 历史 Token 节省与主模型决定账本）。
+- 如需在 Windows 上扩展本地小模型离线整理，推荐安装 [Ollama](https://ollama.com/) 并拉取 `ollama pull qwen2.5:1.5b`，将 `src/enrich.py` 中的推理函数对接到本机 `http://127.0.0.1:11434/api/generate` 即可复用同一套 SQLite 索引表。
+
+> **权限边界**：本地小模型只负责生成检索线索与温记忆摘要，**严禁也不具备登记正式决定的权限**（由 `src/decisions.py` 代码层硬拦截）。
+
+---
+
 ## 隐私与安全约定
 
 - 所有对话原件与 `memory.sqlite` 均保存在本地被 `.gitignore` 忽略的数据目录中，**请勿将私人原话提交到公开仓库**。
