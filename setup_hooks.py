@@ -9,6 +9,7 @@ REPO_DIR = Path(__file__).resolve().parent
 BRIDGE_SCRIPT = REPO_DIR / 'src' / 'bridge.py'
 DECISIONS_SCRIPT = REPO_DIR / 'src' / 'decisions.py'
 DESKTOP_SCRIPT = REPO_DIR / 'src' / 'desktop.py'
+DSH_SCRIPT = REPO_DIR / 'src' / 'dsh_adapter.py'
 
 
 def build_command(python_bin: str, script: Path, project_root: Path, data_dir: Path, extra_args: str = '') -> str:
@@ -59,6 +60,10 @@ def install_hooks(target_project: Path, data_dir: Path, python_bin: str, dry_run
 
     dec_cmd = build_command(python_bin, DECISIONS_SCRIPT, target_project, data_dir, 'add')
     desktop_cmd = build_command(python_bin, DESKTOP_SCRIPT, target_project, data_dir, 'read')
+    dsh_sync_cmd = build_command(
+        python_bin, DSH_SCRIPT, target_project, data_dir, f'sync --workspace {shlex.quote(str(target_project))}'
+    )
+    dsh_recall_cmd = build_command(python_bin, DSH_SCRIPT, target_project, data_dir, 'recall "<当前问题>"')
 
     print(f'✅ 已写入 Antigravity 钩子：{ag_path}')
     print(f'✅ 已写入 Codex 钩子：{codex_path}')
@@ -69,6 +74,9 @@ def install_hooks(target_project: Path, data_dir: Path, python_bin: str, dry_run
         f"""# 本地记忆与主模型决定规则
 - 若在 Codex 桌面端未自动收到【本地记忆·历史摘录】且用户未要求“不带记忆”，回答前可运行：
   `{desktop_cmd}`
+- 若在 DSH 工作区使用（含 `对话工作档案/*.md` 或 DSH 会话日志），可按需同步并检索：
+  · 同步：`{dsh_sync_cmd}`
+  · 回答前检索：`{dsh_recall_cmd}`
 - 重要决定的判定与新旧替代关系仅由主模型负责，本地小模型无权登记。
 - 登记已核验的用户决定命令模板：
   `{dec_cmd} --id <编号> --topic <主题> --actor user --kind confirmed --summary <结论> --source raw/<文件>.json --msg <消息键> --quote "<逐字原话>" --by <主模型名> [--replaces <旧编号>]`
