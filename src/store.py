@@ -358,7 +358,14 @@ def sync_index(raw_dir: Path) -> dict:
                 chain = json.loads(link_file.read_text(encoding='utf-8'))
 
             sid = f.stem
-            source = 'Antigravity' if sid.startswith('agy-') else 'Codex'
+            if sid.startswith('agy-'):
+                source = 'Antigravity'
+            elif sid.startswith('dsh-md-'):
+                source = 'DSH档案'
+            elif sid.startswith('dsh-'):
+                source = 'DSH'
+            else:
+                source = 'Codex'
             window_tag = infer_window_tag(rows)
 
             conn.execute('DELETE FROM turns WHERE session_id = ?', (sid,))
