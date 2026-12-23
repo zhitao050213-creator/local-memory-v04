@@ -97,6 +97,9 @@ def run_qwen_incremental(raw_dir: Path, model_path: Path, limit: int = 0) -> dic
                 'UPDATE turns SET clue = ?, summary = ?, enriched_at = ? WHERE turn_uid = ?',
                 (clue or r['clue'], summary or r['summary'], now_iso, r['turn_uid']),
             )
+            store.upsert_fts_turn(conn, r['turn_uid'])
+        if pending:
+            store.refresh_corpus_meta(conn)
         conn.commit()
     finally:
         conn.close()

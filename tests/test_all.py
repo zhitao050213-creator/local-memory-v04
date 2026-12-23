@@ -389,6 +389,94 @@ def test_dsh_adapter():
         assert 'DSH-DEC-1｜实验样本量｜现行' in out_dec
 
 
+def test_v045_fts5_private_and_progressive_lookup():
+    import paths
+
+    # 1) Inline <private> & 【私密】 tags redacted in-place without dropping normal text
+    msg = '方法章节改用方案B，<private>隐私样本标识P999</private>，另有【私密】敏感备注M888【/私密】已归档。'
+    redacted = store.redact(msg)
+    assert '方法章节改用方案B' in redacted and '已归档' in redacted
+    assert 'P999' not in redacted and 'M888' not in redacted
+    assert redacted.count('[已隐藏私密]') == 2
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp).resolve()
+        # Cross-platform lock smoke test
+        with paths.file_lock(td / '.test.lock'):
+            assert (td / '.test.lock').exists()
+
+        raw_dir = td / 'raw'
+        raw_dir.mkdir()
+        rows, ids = {}, {}
+        _make_turn(
+            rows,
+            ids,
+            'p1',
+            '2026-12-24T01:00:00Z',
+            '先讨论实验方案 A 的基础流程。',
+            '2026-12-24T01:01:00Z',
+            '方案 A 包含三组对照样本。',
+        )
+        _make_turn(
+            rows,
+            ids,
+            'p2',
+            '2026-12-24T01:05:00Z',
+            '改用方案 B，<private>绝密参数Z7766</private>，重点是误差棒规范。',
+            '2026-12-24T01:06:00Z',
+            '已切换至方案 B 误差棒规范：' + '误差分析与校准记录。' * 180,
+        )
+        _make_turn(
+            rows,
+            ids,
+            'p3',
+            '2026-12-24T01:10:00Z',
+            '准备答辩 PPT 大纲。',
+            '2026-12-24T01:11:00Z',
+            '答辩 PPT 建议 15 页以内。',
+        )
+        f = raw_dir / '44444444-4444-4444-4444-444444444444.json'
+        links.write(f, rows)
+        links.build(f, rows, ids)
+        store.sync_index(raw_dir)
+
+        conn = store.connect(raw_dir)
+        assert store._has_fts5(conn)
+        assert conn.execute('SELECT COUNT(*) FROM turns_fts').fetchone()[0] == 3
+        conn.execute("UPDATE meta SET value = 'stale_ver' WHERE key = 'fts_dict_ver'")
+        conn.commit()
+        conn.close()
+        store.sync_index(raw_dir)
+        conn = store.connect(raw_dir)
+        assert conn.execute("SELECT value FROM meta WHERE key = 'fts_dict_ver'").fetchone()[0] == store._fts_dict_version()
+        conn.close()
+
+        assert store.query_memory('绝密参数Z7766', raw_dir) == []
+        assert store.query_memory('C++ NOT OR AND "引号" * : - 误差棒规范', raw_dir)
+
+        conn = store.connect(raw_dir)
+        t_uid = '44444444-4444-4444-4444-444444444444#p3'
+        conn.execute("UPDATE turns SET clue = '毕业答辩幻灯片框架' WHERE turn_uid = ?", (t_uid,))
+        store.upsert_fts_turn(conn, t_uid)
+        conn.commit()
+        conn.close()
+        clue_hits = store.search_index('幻灯片框架', raw_dir)
+        assert clue_hits and clue_hits[0]['turn_uid'] == t_uid
+
+        idx_hits = store.search_index('误差棒规范 方案 B', raw_dir, limit=5)
+        assert idx_hits and idx_hits[0]['turn_uid'].endswith('#p2')
+        tl = store.get_timeline(idx_hits[0]['turn_uid'], raw_dir, before=1, after=1)
+        assert len(tl) == 3 and tl[1]['is_anchor'] is True
+
+        full_turn = store.get_entry(idx_hits[0]['turn_uid'], raw_dir)
+        assert '绝密参数Z7766' not in full_turn['prompt'] and '[已隐藏私密]' in full_turn['prompt']
+        assert len(full_turn['answer']) > 1500
+
+        raw_msg = store.get_entry(f'raw/{f.name}', raw_dir, '#p2_u')
+        assert raw_msg['role'] == '用户' and '绝密参数Z7766' not in raw_msg['content']
+        assert 'error' in store.get_entry('../secret.json', raw_dir, '1')
+
+
 if __name__ == '__main__':
     test_links_chain()
     test_redaction_and_cleanup()
@@ -396,4 +484,5 @@ if __name__ == '__main__':
     test_decisions_abc_guards_and_conflicts()
     test_bridge_roundtrip()
     test_dsh_adapter()
+    test_v045_fts5_private_and_progressive_lookup()
     print('ALL TESTS PASSED')
