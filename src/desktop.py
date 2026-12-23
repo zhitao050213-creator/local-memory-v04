@@ -23,10 +23,6 @@ def cache_dir() -> Path:
     return b.base_dir() / 'desktop_cache'
 
 
-def sessions_dir() -> Path:
-    return Path.home() / '.codex' / 'sessions'
-
-
 def pause_file() -> Path:
     return b.base_dir() / 'PAUSE_AUTO_MEMORY'
 
@@ -51,13 +47,13 @@ def native(p: dict, status: str):
 
 
 def latest(f: Path):
-    sroot = sessions_dir().resolve()
+    sroot = paths.codex_sessions_dir().resolve()
     if f.is_symlink() or not f.resolve().is_relative_to(sroot):
         return None
     with f.open('rb') as s:
         meta = json.loads(next(s))['payload']
         if (
-            meta.get('cwd') != str(b.root_dir())
+            not paths.same_project(meta.get('cwd'), b.root_dir())
             or meta.get('originator') != 'Codex Desktop'
             or isinstance(meta.get('source'), dict)
         ):
@@ -140,8 +136,8 @@ def watch():
     seen = {}
     start = time.time() - 900
     while True:
-        if not pause_file().exists() and sessions_dir().exists():
-            for f in sessions_dir().rglob('rollout-*.jsonl'):
+        if not pause_file().exists() and paths.codex_sessions_dir().exists():
+            for f in paths.codex_sessions_dir().rglob('rollout-*.jsonl'):
                 try:
                     st = f.stat()
                     if st.st_mtime < start or seen.get(f) == st.st_mtime_ns:
@@ -180,6 +176,7 @@ def status():
 
 
 if __name__ == '__main__':
+    paths.configure_cli()
     if sys.argv[1:] == ['watch']:
         watch()
     elif sys.argv[1:] == ['status']:
@@ -189,6 +186,6 @@ if __name__ == '__main__':
         if not sid or pause_file().exists() or Path.cwd().resolve() != b.root_dir():
             sys.exit('无当前项目线程或已暂停')
         path_for(sid)
-        if sessions_dir().exists():
-            for f in sessions_dir().rglob('rollout-*-' + sid + '.jsonl'):
+        if paths.codex_sessions_dir().exists():
+            for f in paths.codex_sessions_dir().rglob('rollout-*-' + sid + '.jsonl'):
                 process(f, True)

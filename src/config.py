@@ -1,8 +1,16 @@
-"""Shared V0.4.5 defaults. Character budgets count Python characters, not tokens."""
+"""Shared V0.5 defaults. Character budgets count Python characters, not tokens."""
 
-VERSION = 'V0.4.5'
+VERSION = 'V0.5'
 CODEX_RETRIES = (0, 0.12, 0.3, 0.6, 1)
 AG_RETRIES = (0, 0.15, 0.35, 0.65)
+
+# Client log locations relative to the current account's home directory.
+CODEX_SESSIONS = ('.codex', 'sessions')
+AG_HOME = '.gemini'
+AG_CLIENTS = ('antigravity', 'antigravity-ide', 'antigravity-cli')
+AG_LOG_DIR = ('.system_generated', 'logs')
+AG_TRANSCRIPT = 'transcript.jsonl'
+AG_FULL_TRANSCRIPT = 'transcript_full.jsonl'
 
 # Index and candidate selection
 PERIOD_SECONDS = 1800
@@ -89,3 +97,14 @@ LIST_WIDTH = 320
 TEXT_WIDTH = 50
 TEXT_PAD = 12
 LINE_GAP = 5
+
+# One-hop evidence and optional, bounded local semantic reranking.
+EDGE_LIMIT = 3
+ENTITY_LIMIT = 64
+BGE_DIR_ENV = 'MEMORY_BGE_DIR'
+BGE_MAX_TOKENS = 240
+BGE_CANDIDATES = 32
+BGE_MIN_COSINE = 0.66
+BGE_MIN_MARGIN = 0.08
+BGE_MAX_GAP = 0.10
+RRF_K = 60

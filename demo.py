@@ -64,6 +64,7 @@ def run_demo():
             quote='先选实验方案 A 作为初稿，样本量暂定 60',
             recorded_by='Demo-Main-Model',
         )
+        decisions.add_dependency(raw_dir, 'A', 'draft', 'docs/method.md', 'Demo-Main-Model')
         decisions.record_decision(
             raw_dir,
             event_id='B',
@@ -93,7 +94,7 @@ def run_demo():
         print('\n--- 自动生成的正式决定账本（decisions_ledger.md）---')
         print(decisions.ledger_path_for(raw_dir).read_text(encoding='utf-8'))
 
-        print('=== 3. 验证安全拦截：如果本地小模型（如千问）试图越权登记，会被硬拦截 ===')
+        print('=== 3. 验证登记规则会拒绝已知的小模型自报名 ===')
         try:
             decisions.record_decision(
                 raw_dir,
@@ -101,7 +102,7 @@ def run_demo():
                 topic='实验方案',
                 actor='user',
                 kind='confirmed',
-                summary='越权登记测试',
+                summary='自报名过滤测试',
                 source_file='raw/s2.json',
                 message_id='u2',
                 quote='我正式确认改用实验方案 B 替代方案 A',
@@ -122,7 +123,20 @@ def run_demo():
                     for label, content in parts:
                         print(f'    - {label}: {content[:120]}' + ('…' if len(content) > 120 else ''))
 
-        print('\n=== 5. 账本自检（核对文件链接、总数与原话一致性）===')
+        print('\n=== 5. 撤回方案 B，核对两份稿件 ===')
+        decisions.add_dependency(raw_dir, 'B', 'ppt', 'slides/defense.md', 'Demo-Main-Model')
+        withdrawal = '撤回方案 B，暂时不确定新方案。'
+        links.write(raw_dir / 's4.json', {'u4': ['2026-12-20T15:00:00Z', '用户', withdrawal]})
+        decisions.record_decision(
+            raw_dir, event_id='R', topic='实验方案', actor='user', kind='retracted',
+            summary='撤回 B，暂不采用其他方案', replaces='B', source_file='raw/s4.json',
+            message_id='u4', quote=withdrawal, recorded_by='Demo-Main-Model',
+        )
+        for state in decisions.compute_states(raw_dir):
+            if state['dependencies']:
+                print(state['event_id'], decisions.STATUS_LABELS[state['status']], state['dependencies'])
+
+        print('\n=== 6. 账本自检（核对文件链接、总数与原话一致性）===')
         errs = decisions.validate_ledger(raw_dir)
         print('校验结果：', '✅ 全部通过' if not errs else f'❌ 发现异常：{errs}')
 

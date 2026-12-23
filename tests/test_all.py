@@ -1,4 +1,4 @@
-"""Unified standalone regression test suite for local-memory-v04 (macOS / Linux / Windows)."""
+"""Unified standalone regression test suite for WeaveDesk memory (macOS / Linux / Windows)."""
 import json
 import os
 import sys
@@ -269,11 +269,12 @@ def test_bridge_roundtrip():
             os.environ.get('MEMORY_PROJECT_ROOT'),
             os.environ.get('MEMORY_DATA_DIR'),
             os.environ.get('HOME'),
+            os.environ.get('USERPROFILE'),
         )
         try:
             os.environ['MEMORY_PROJECT_ROOT'] = str(proj)
             os.environ['MEMORY_DATA_DIR'] = str(ddir)
-            os.environ['HOME'] = str(td)
+            os.environ['HOME'] = os.environ['USERPROFILE'] = str(td)
             sid = '12345678-1234-1234-1234-123456789abc'
             tpath = td / '.gemini/antigravity/brain' / sid / '.system_generated/logs/transcript.jsonl'
             tpath.parent.mkdir(parents=True)
@@ -306,7 +307,7 @@ def test_bridge_roundtrip():
             assert bridge.skipped_followup is True
             assert bridge.handle(dict(ev, lastUserInput='不带记忆 ' + q)) == {}
         finally:
-            for k, v in zip(('MEMORY_PROJECT_ROOT', 'MEMORY_DATA_DIR', 'HOME'), old_env):
+            for k, v in zip(('MEMORY_PROJECT_ROOT', 'MEMORY_DATA_DIR', 'HOME', 'USERPROFILE'), old_env):
                 if v is None:
                     os.environ.pop(k, None)
                 else:

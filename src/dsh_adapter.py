@@ -1,4 +1,4 @@
-"""Generic DSH workspace & session adapter for local-memory-v04.
+"""Generic DSH workspace & session adapter for WeaveDesk memory.
 
 Supports:
 1. Importing DSH Markdown work archives (e.g. `<workspace>/对话工作档案/*.md` or custom folder).
@@ -275,7 +275,8 @@ def watch_loop(
 
 
 def main():
-    ap = argparse.ArgumentParser(description='DSH workspace & session adapter for local-memory-v04.')
+    paths.configure_cli()
+    ap = argparse.ArgumentParser(description='DSH workspace & session adapter for WeaveDesk memory.')
     sub = ap.add_subparsers(dest='cmd')
 
     p_sync = sub.add_parser('sync', help='One-shot sync of DSH archives/sessions into SQLite')

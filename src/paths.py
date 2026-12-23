@@ -1,10 +1,86 @@
-"""Portable path resolution and cross-platform file locking for local-memory-v04."""
+"""Portable path resolution and cross-platform file locking for WeaveDesk memory."""
+import argparse
 import contextlib
+import ntpath
 import os
+import posixpath
+import sys
 from pathlib import Path
+import re
+from urllib.parse import unquote, urlsplit
+
+import config as cfg
 
 CODE_DIR = Path(__file__).resolve().parent
 REPO_DIR = CODE_DIR.parent
+
+
+def configure_cli():
+    """Consume only leading project options. Leave subcommand arguments untouched."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('--root')
+    parser.add_argument('--data-dir')
+    parser.add_argument('rest', nargs=argparse.REMAINDER)
+    args, unknown = parser.parse_known_args()
+
+    if args.root:
+        os.environ['MEMORY_PROJECT_ROOT'] = args.root
+    if args.data_dir:
+        os.environ['MEMORY_DATA_DIR'] = args.data_dir
+    sys.argv[1:] = unknown + args.rest
+
+
+def local_path(value, windows):
+    """Decode only local file URIs. Never treat a remote URI as a local root."""
+    if not isinstance(value, str) or not value:
+        return ''
+    if value.lower().startswith('file:'):
+        try:
+            uri = urlsplit(value)
+            if uri.netloc.lower() not in ('', 'localhost') or uri.query or uri.fragment:
+                return ''
+            value = unquote(uri.path, errors='strict')
+        except ValueError:
+            return ''
+        if windows and value.startswith('/') and ntpath.splitdrive(value[1:])[0]:
+            value = value[1:]
+    if windows and value.startswith('\\\\?\\') and ntpath.splitdrive(value[4:])[0]:
+        value = value[4:]
+    if not value or any(ord(c) < 32 for c in value):
+        return ''
+    return value
+
+
+def same_project(value, root):
+    """Match exact absolute roots, tolerating drive case, URI escapes and separators."""
+    root = str(root)
+    windows = bool(ntpath.splitdrive(root)[0])
+    value = local_path(value, windows)
+    module = ntpath if windows else posixpath
+    if not module.isabs(value) or '..' in value.replace('\\', '/').split('/'):
+        return False
+    return module.normcase(module.normpath(value)) == module.normcase(module.normpath(root))
+
+
+def codex_sessions_dir():
+    return Path.home().joinpath(*cfg.CODEX_SESSIONS)
+
+
+def antigravity_transcript(session_id, supplied=''):
+    """Resolve the client hint within this session's supported local log locations."""
+    if not isinstance(session_id, str) or not re.fullmatch('[0-9a-f-]{36}', session_id):
+        return None
+    roots = [
+        Path.home().joinpath(cfg.AG_HOME, client, 'brain', session_id, *cfg.AG_LOG_DIR)
+        for client in cfg.AG_CLIENTS
+    ]
+    candidate = Path(supplied or '')
+    if not candidate.is_absolute():
+        candidate = roots[0] / cfg.AG_TRANSCRIPT
+    if candidate.parent not in roots or candidate.name not in (cfg.AG_TRANSCRIPT, cfg.AG_FULL_TRANSCRIPT):
+        return None
+    # Keep a queued full-transcript hint until the file exists or a read is attempted.
+    return candidate
 
 
 def project_root() -> Path:
@@ -74,6 +150,8 @@ def file_lock(lock_path: Path):
                     break
                 except OSError:
                     time.sleep(0.05)
+            if not locked:
+                raise TimeoutError('Memory lock busy')
             try:
                 yield
             finally:

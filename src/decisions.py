@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import paths
@@ -16,7 +16,9 @@ import store
 
 DISALLOWED_RECORDER_RE = re.compile(r'qwen|千问|mlx|small|local-small|auto', re.I)
 VALID_ACTORS = {'user', 'ai'}
-VALID_KINDS = {'confirmed', 'proposal', 'fact_unverified'}
+USER_ACTIONS = {'confirmed', 'retracted'}
+VALID_KINDS = USER_ACTIONS | {'proposal', 'fact_unverified'}
+DEPENDENCY_LABELS = {'current': '现行', 'stale': '⚠️ 前提已变更（stale）', 'conflict': '⚠️ 前提冲突待裁定'}
 
 
 class DecisionError(ValueError):
@@ -45,6 +47,13 @@ def _resolve_raw_file(raw_dir: Path, source_file: str) -> tuple:
     return f'raw/{fname}', target
 
 
+def _check_recorder(recorded_by):
+    if not recorded_by or not recorded_by.strip():
+        raise DecisionError('必须注明登记的主模型名称（recorded_by）')
+    if DISALLOWED_RECORDER_RE.search(recorded_by):
+        raise DecisionError(f'禁止由本地小模型或自动脚本登记重要决定：{recorded_by}')
+
+
 def verify_evidence(
     raw_dir: Path,
     *,
@@ -55,16 +64,13 @@ def verify_evidence(
     quote: str,
     recorded_by: str,
 ) -> tuple:
-    if not recorded_by or not recorded_by.strip():
-        raise DecisionError('必须注明登记的主模型名称（recorded_by）')
-    if DISALLOWED_RECORDER_RE.search(recorded_by):
-        raise DecisionError(f'禁止由本地小模型或自动脚本登记重要决定：{recorded_by}')
+    _check_recorder(recorded_by)
     if actor not in VALID_ACTORS:
         raise DecisionError(f'非法 actor：{actor}（仅允许 user / ai）')
     if kind not in VALID_KINDS:
-        raise DecisionError(f'非法 kind：{kind}（仅允许 confirmed / proposal / fact_unverified）')
-    if kind == 'confirmed' and actor != 'user':
-        raise DecisionError('只有用户确认（actor=user）才能登记为 confirmed；AI 建议请用 proposal')
+        raise DecisionError(f'非法 kind：{kind}（仅允许 {sorted(VALID_KINDS)}）')
+    if kind in USER_ACTIONS and actor != 'user':
+        raise DecisionError('只有用户（actor=user）才能确认或撤回决定；AI 建议请用 proposal')
 
     q_clean = (quote or '').strip()
     if len(q_clean) < 4:
@@ -77,9 +83,9 @@ def verify_evidence(
         raise DecisionError(f'在 {norm_rel} 中找不到消息编号：{msg_key}')
 
     occurred_at, role, body = rows[msg_key]
-    if kind == 'confirmed' and role != '用户':
+    if kind in USER_ACTIONS and role != '用户':
         raise DecisionError(
-            f'核验失败：{norm_rel} #{msg_key} 的发言角色为「{role}」，不能作为用户正式确认（confirmed）的证据'
+            f'核验失败：{norm_rel} #{msg_key} 的发言角色为「{role}」，不能作为用户确认或撤回的证据'
         )
     if kind == 'proposal' and actor == 'ai' and role != '助手':
         raise DecisionError(
@@ -140,6 +146,9 @@ def record_decision(
     if not eid or not top or not summ:
         raise DecisionError('event_id、topic、summary 均为必填项')
 
+    if kind == 'retracted' and not repl:
+        raise DecisionError('撤回必须通过 replaces 指定目标决定')
+
     norm_rel, msg_ts = verify_evidence(
         raw_dir,
         actor=actor,
@@ -154,6 +163,7 @@ def record_decision(
 
     conn = store.connect(raw_dir)
     try:
+        conn.execute('BEGIN IMMEDIATE')
         existing = conn.execute(
             'SELECT content_hash FROM decisions WHERE event_id = ?',
             (eid,),
@@ -192,38 +202,69 @@ def record_decision(
                     now_iso,
                 ),
             )
-            conn.commit()
             action = 'inserted'
+        states = _snapshot(conn, refresh=True)
+        conn.commit()
     finally:
         conn.close()
 
-    states = compute_states(raw_dir)
     export_ledger(raw_dir, states)
     cur = next((s for s in states if s['event_id'] == eid), None)
     return {'action': action, 'decision': cur}
 
 
+def add_dependency(raw_dir: Path, decision_id: str, target_type: str, target_ref: str, recorded_by: str) -> dict:
+    """Link an artifact or entity to a confirmed decision without changing its evidence."""
+    _check_recorder(recorded_by)
+    ref = target_ref.strip().replace('\\', '/')
+    if (not re.fullmatch(r'[a-z][a-z0-9_-]*', target_type)
+            or not ref or PureWindowsPath(ref).anchor or '..' in ref.split('/')
+            or not ref.isprintable() or store.redact(ref) != ref):
+        raise DecisionError('依赖目标需为有效类型和项目相对路径或脱敏标识')
+    conn = store.connect(raw_dir)
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        if not conn.execute(
+            "SELECT 1 FROM decisions WHERE event_id=? AND kind='confirmed' AND actor='user'", (decision_id,)
+        ).fetchone():
+            raise DecisionError('只能关联已登记的用户决定')
+        conn.execute(
+            "INSERT OR IGNORE INTO decision_deps(decision_id,target_type,target_ref,status) VALUES (?,?,?,'current')",
+            (decision_id, target_type, ref),
+        )
+        states = _snapshot(conn, refresh=True)
+        conn.commit()
+    finally:
+        conn.close()
+    export_ledger(raw_dir, states)
+    return next(s for s in states if s['event_id'] == decision_id)
+
+
 def compute_states(raw_dir: Path) -> list:
     conn = store.connect(raw_dir)
     try:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                'SELECT * FROM decisions ORDER BY topic ASC, event_id ASC'
-            ).fetchall()
-        ]
+        conn.execute('BEGIN')
+        return _snapshot(conn)
     finally:
         conn.close()
+
+
+def _snapshot(conn, refresh=False):
+    """Compute decision and dependency states in the same transaction."""
+    rows = [dict(r) for r in conn.execute('SELECT * FROM decisions ORDER BY topic, event_id')]
+    deps = collections.defaultdict(list)
+    for dep in conn.execute('SELECT * FROM decision_deps ORDER BY decision_id, target_type, target_ref'):
+        deps[dep['decision_id']].append(dict(dep))
 
     by_id = {r['event_id']: r for r in rows}
     replacers = collections.defaultdict(list)
     for r in rows:
-        if r['kind'] == 'confirmed' and r['actor'] == 'user' and r['replaces']:
+        if r['kind'] in USER_ACTIONS and r['actor'] == 'user' and r['replaces']:
             replacers[r['replaces']].append(r['event_id'])
 
     cycle_ids = set()
     for r in rows:
-        if r['kind'] != 'confirmed' or not r['replaces']:
+        if r['kind'] not in USER_ACTIONS or not r['replaces']:
             continue
         visited = []
         cur = r['event_id']
@@ -234,7 +275,7 @@ def compute_states(raw_dir: Path) -> list:
                 break
             visited.append(cur)
             nxt = by_id[cur]['replaces']
-            if not nxt or by_id[cur]['kind'] != 'confirmed':
+            if not nxt or by_id[cur]['kind'] not in USER_ACTIONS:
                 break
             cur = nxt
 
@@ -251,13 +292,15 @@ def compute_states(raw_dir: Path) -> list:
             status = 'pending'
         elif kind == 'fact_unverified':
             status = 'unverified'
-        elif kind == 'confirmed':
+        elif kind in USER_ACTIONS:
             if eid in cycle_ids:
                 reasons.append('检测到循环替代关系，暂停自动选择')
             if repl:
                 target = by_id.get(repl)
                 if not target:
                     reasons.append(f'找不到被替代目标 {repl}')
+                elif target['project_id'] != r['project_id']:
+                    reasons.append('禁止跨项目替代')
                 elif target['topic'] != r['topic']:
                     reasons.append(f'跨主题替代（{r["topic"]} -> {target["topic"]}）')
                 elif target['kind'] != 'confirmed':
@@ -269,15 +312,18 @@ def compute_states(raw_dir: Path) -> list:
             valid_children = [
                 cid
                 for cid in sorted(replacers.get(eid, []))
-                if cid not in cycle_ids and by_id[cid]['topic'] == r['topic']
+                if kind == 'confirmed' and cid not in cycle_ids and by_id[cid]['topic'] == r['topic']
+                and by_id[cid]['project_id'] == r['project_id']
             ]
             if len(valid_children) > 1:
                 reasons.append(f'存在多条并发新决定（{", ".join(valid_children)}）同时替代本条，请用户裁定')
 
             if reasons:
                 status = 'conflict'
+            elif kind == 'retracted':
+                status = 'retracted'
             elif valid_children:
-                status = 'superseded'
+                status = 'retracted' if by_id[valid_children[0]]['kind'] == 'retracted' else 'superseded'
                 superseded_by = valid_children
             else:
                 status = 'active'
@@ -286,6 +332,15 @@ def compute_states(raw_dir: Path) -> list:
         enriched['status'] = status
         enriched['superseded_by'] = superseded_by
         enriched['conflict_reason'] = '；'.join(reasons)
+        enriched['dependencies'] = deps[eid]
+        dep_status = {'active': 'current', 'conflict': 'conflict'}.get(status, 'stale')
+        for dep in deps[eid]:
+            if refresh and dep['status'] != dep_status:
+                conn.execute(
+                    'UPDATE decision_deps SET status=? WHERE decision_id=? AND target_type=? AND target_ref=?',
+                    (dep_status, eid, dep['target_type'], dep['target_ref']),
+                )
+            dep['status'] = dep_status
         out.append(enriched)
 
     return out
@@ -293,11 +348,21 @@ def compute_states(raw_dir: Path) -> list:
 
 STATUS_LABELS = {
     'active': '现行',
+    'retracted': '已撤回',
     'superseded': '历史',
     'pending': '待确认',
     'unverified': '待核实',
     'conflict': '冲突待裁定',
 }
+
+
+def _relation(s, *, incoming=False):
+    # A replacement can itself be withdrawn later. The two edges differ.
+    return '撤回' if s['status' if incoming else 'kind'] == 'retracted' else '替代'
+
+
+def _dependency_line(dep):
+    return f"{DEPENDENCY_LABELS[dep['status']]} · {dep['target_type']} · {dep['target_ref']}"
 
 
 def export_ledger(raw_dir: Path, states: list = None) -> Path:
@@ -308,9 +373,9 @@ def export_ledger(raw_dir: Path, states: list = None) -> Path:
     lines = [
         '# 本地记忆 · 正式决定账本',
         '',
-        f'共登记 **{len(states)}** 条记录：现行 **{counts["active"]}** 条｜冲突 **{counts["conflict"]}** 条｜待确认 **{counts["pending"]}** 条｜待核实 **{counts["unverified"]}** 条｜历史 **{counts["superseded"]}** 条。',
+        f'共登记 **{len(states)}** 条记录：现行 **{counts["active"]}** 条｜冲突 **{counts["conflict"]}** 条｜待确认 **{counts["pending"]}** 条｜待核实 **{counts["unverified"]}** 条｜历史 **{counts["superseded"]}** 条｜已撤回（含撤回事件） **{counts["retracted"]}** 条。',
         '',
-        '> 本文件由 `decisions.py` 根据 `memory.sqlite` 自动生成；每条记录均经本地原文核验。仅主模型可登记，小模型无权写入。',
+        '> 本文件由 `decisions.py` 根据 `memory.sqlite` 自动生成；每条记录均经本地原文核验。项目约定由主模型登记。名称过滤无法认证调用者身份。',
         '',
     ]
 
@@ -322,6 +387,7 @@ def export_ledger(raw_dir: Path, states: list = None) -> Path:
             ('active', '## ✅ 现行生效决定'),
             ('pending', '## 🕒 待确认建议（AI 提出，尚未经用户确认）'),
             ('unverified', '## ❓ 待核实事实'),
+            ('retracted', '## 已撤回决定及撤回事件'),
             ('superseded', '## 🗂️ 历史已替代决定（保留可追溯）'),
         ]:
             items = [s for s in states if s['status'] == group_key]
@@ -333,9 +399,9 @@ def export_ledger(raw_dir: Path, states: list = None) -> Path:
                 rel_link = s['source_file'] if raw_dir.name == 'raw' else Path(s['source_file']).name
                 extra = []
                 if s['replaces']:
-                    extra.append(f"替代 `{s['replaces']}`")
+                    extra.append(f"{_relation(s)} `{s['replaces']}`")
                 if s['superseded_by']:
-                    extra.append(f"已被 `{','.join(s['superseded_by'])}` 替代")
+                    extra.append(f"已被 `{','.join(s['superseded_by'])}` {_relation(s, incoming=True)}")
                 if s['conflict_reason']:
                     extra.append(f"冲突原因：{s['conflict_reason']}")
                 extra_txt = ('｜' + '；'.join(extra)) if extra else ''
@@ -345,6 +411,8 @@ def export_ledger(raw_dir: Path, states: list = None) -> Path:
                 lines.append(
                     f"  - 原话依据（`{s['source_file']} #{s['message_id']}`，{s['occurred_at'][:19]}，登记：{s['recorded_by']}）：「{s['quote']}」"
                 )
+                for dep in s['dependencies']:
+                    lines.append(f"  - {_dependency_line(dep)}")
             lines.append('')
 
     content = '\n'.join(lines).rstrip() + '\n'
@@ -388,6 +456,13 @@ def validate_ledger(raw_dir: Path) -> list:
             if not target_path.is_file():
                 errors.append(f'决定账本坏链接：{link_target}')
     return errors
+
+
+def _direct_match(label: str, query: str) -> bool:
+    # ASCII IDs can adjoin Chinese prose, but not a longer ASCII identifier.
+    left = r'(?<![A-Za-z0-9_])' if label[:1].isascii() else ''
+    right = r'(?![A-Za-z0-9_])' if label[-1:].isascii() else ''
+    return bool(label and re.search(left + re.escape(label) + right, query))
 
 
 def relevant_decisions(raw_dir: Path, q: str, max_items: int = 8) -> list:
@@ -441,6 +516,23 @@ def relevant_decisions(raw_dir: Path, q: str, max_items: int = 8) -> list:
             if score_item(s) > 0:
                 add_entry(s)
 
+    # One hop only: include affected artifacts when querying either endpoint.
+    by_id = {s['event_id']: s for s in states}
+    for s in states:
+        direct = _direct_match(s['topic'], q) or _direct_match(s['event_id'], q) or any(
+            _direct_match(dep['target_ref'], q.replace('\\', '/')) for dep in s['dependencies']
+        )
+        if direct or (s['status'] == 'retracted' and score_item(s) > 0):
+            add_entry(s)
+            for successor in s['superseded_by']:
+                add_entry(by_id[successor])
+        if s['dependencies'] and score_item(s) > 0:
+            add_entry(s)
+    for s in chosen.copy():
+        previous = by_id.get(s['replaces'])
+        if previous and (previous['dependencies'] or s['kind'] == 'retracted'):
+            add_entry(previous)
+
     if not chosen:
         return []
 
@@ -449,18 +541,21 @@ def relevant_decisions(raw_dir: Path, q: str, max_items: int = 8) -> list:
         tag = STATUS_LABELS[s['status']]
         meta = [f"{s['event_id']}｜{s['topic']}｜{tag}"]
         if s['replaces']:
-            meta.append(f"替代 {s['replaces']}")
+            meta.append(f"{_relation(s)} {s['replaces']}")
         if s['superseded_by']:
-            meta.append(f"已被 {','.join(s['superseded_by'])} 替代")
+            meta.append(f"已被 {','.join(s['superseded_by'])} {_relation(s, incoming=True)}")
         if s['conflict_reason']:
             meta.append(f"⚠ {s['conflict_reason']}")
         body = f"{s['summary']}（原话依据：「{s['quote']}」｜{s['source_file']} #{s['message_id']}）"
         lines.append([' · '.join(meta), body])
+        for dep in s['dependencies']:
+            lines.append([f"依赖 {s['event_id']}", _dependency_line(dep)])
 
     return [('⭐ 正式决定与状态（已核验原文，永不截断）', lines)]
 
 
 def main():
+    paths.configure_cli()
     ap = argparse.ArgumentParser(description='Manage verified main-model decisions in local memory.')
     sub = ap.add_subparsers(dest='cmd')
 
@@ -468,13 +563,19 @@ def main():
     p_add.add_argument('--id', required=True, dest='event_id')
     p_add.add_argument('--topic', required=True)
     p_add.add_argument('--actor', required=True, choices=['user', 'ai'])
-    p_add.add_argument('--kind', required=True, choices=['confirmed', 'proposal', 'fact_unverified'])
+    p_add.add_argument('--kind', required=True, choices=sorted(VALID_KINDS))
     p_add.add_argument('--summary', required=True)
     p_add.add_argument('--source', required=True, dest='source_file')
     p_add.add_argument('--msg', required=True, dest='message_id')
     p_add.add_argument('--quote', required=True)
     p_add.add_argument('--by', required=True, dest='recorded_by')
     p_add.add_argument('--replaces', default='')
+
+    p_dep = sub.add_parser('depend', help='Link an artifact to a confirmed decision')
+    p_dep.add_argument('--id', required=True)
+    p_dep.add_argument('--type', required=True)
+    p_dep.add_argument('--ref', required=True)
+    p_dep.add_argument('--by', required=True)
 
     sub.add_parser('list', help='List all decisions with computed states')
     sub.add_parser('validate', help='Verify all links, counts, and verbatim quotes')
@@ -497,6 +598,9 @@ def main():
             replaces=args.replaces,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == 'depend':
+        state = add_dependency(rdir, args.id, args.type, args.ref, args.by)
+        print(json.dumps(state, ensure_ascii=False, indent=2))
     elif args.cmd == 'validate':
         errs = validate_ledger(rdir)
         if errs:

@@ -4,8 +4,9 @@ import json
 import re
 import sys
 import time
-from pathlib import Path
-from urllib.parse import unquote
+from collections import deque
+from contextlib import closing
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as cfg
@@ -28,10 +29,54 @@ def raw_dir() -> Path:
     return paths.raw_dir(base_dir())
 
 
-def sync_codex_sessions() -> int:
+def changed_paths(payload):
+    """Only accept structured file events. Never infer edits from text or Git status."""
+    for field in ('changed_files', 'changedFiles', 'modified_files', 'modifiedFiles', 'changes'):
+        entries = payload.get(field)
+        if isinstance(entries, (list, dict)):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    entry = entry.get('path')
+                if isinstance(entry, str):
+                    yield entry
+
+
+def record_files(sid, turn, changes):
+    root = root_dir()
+    memory = base_dir()
+    files = set()
+    for value in changes:
+        value = paths.local_path(value, sys.platform == 'win32')
+        if not value or '..' in PureWindowsPath(value).parts or store.redact(value) != value:
+            continue
+        # Do not resolve foreign drives or network shares even for malformed hook events.
+        drive = PureWindowsPath(value).drive
+        if drive and (drive.lower() != root.drive.lower() or not Path(value).is_absolute()):
+            continue
+        try:
+            candidate = (root / value).resolve()
+            relative = candidate.relative_to(root)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if not relative.parts or candidate.is_relative_to(memory) or any(
+            name.lower() in ('.git', '.local-memory', '.env') for name in relative.parts
+        ):
+            continue
+        files.add(relative.as_posix())
+    if not files:
+        return
+    with closing(store.connect(raw_dir())) as conn, conn:
+        conn.executemany(
+            """INSERT OR IGNORE INTO turn_files(turn_uid, path)
+               SELECT turn_uid, ? FROM turns WHERE session_id=? AND turn_id=? AND category='normal'""",
+            [(path, sid, str(turn)) for path in sorted(files)],
+        )
+
+
+def sync_codex_sessions(stop_sid=None, edits=None) -> int:
     """Read local Codex CLI/Desktop session logs matching root_dir() into raw_dir()."""
     errors = 0
-    sessions_root = Path.home() / '.codex' / 'sessions'
+    sessions_root = paths.codex_sessions_dir()
     if not sessions_root.exists():
         return 0
     rdir = raw_dir()
@@ -44,7 +89,7 @@ def sync_codex_sessions() -> int:
                 meta = json.loads(next(f))['payload']
                 sid = meta['id']
                 if (
-                    meta.get('cwd') != target_cwd
+                    not paths.same_project(meta.get('cwd'), target_cwd)
                     or isinstance(meta.get('source'), dict)
                     or not re.fullmatch('[0-9a-f-]{36}', sid)
                 ):
@@ -59,6 +104,9 @@ def sync_codex_sessions() -> int:
                     if event.get('type') != 'event_msg' or p.get('type') != 'item_completed':
                         continue
                     x = p['item']
+                    if (sid == stop_sid and edits is not None and x['type'] == 'FileChange'
+                            and x.get('status') == 'completed' and p.get('turn_id')):
+                        edits.setdefault(p['turn_id'], set()).update(changed_paths(x))
                     if x['type'] not in ('UserMessage', 'AgentMessage'):
                         continue
                     ids[x['id']] = p.get('turn_id')
@@ -90,7 +138,7 @@ def sync_codex_sessions() -> int:
 def eligible(p: dict) -> bool:
     bdir = base_dir()
     rroot = str(root_dir())
-    if (bdir / 'PAUSE_AUTO_MEMORY').exists() or p.get('cwd') != rroot:
+    if (bdir / 'PAUSE_AUTO_MEMORY').exists() or not paths.same_project(p.get('cwd'), rroot):
         return False
     if (
         p.get('agent_id')
@@ -99,7 +147,7 @@ def eligible(p: dict) -> bool:
     ):
         return False
     return all(
-        unquote(x.removeprefix('file://')).rstrip('/') == rroot
+        paths.same_project(x, rroot)
         for x in p.get('workspacePaths', [])
     )
 
@@ -113,46 +161,45 @@ def save_ag(p: dict, q: str) -> int:
         return 0
     if store.is_opt_out(q) or store.is_internal_payload(q) or MARK in q:
         return 0
-    path = Path(p.get('transcriptPath', ''))
-    if not path.is_absolute():
-        path = (
-            Path.home()
-            / '.gemini/antigravity/brain'
-            / sid
-            / '.system_generated/logs/transcript.jsonl'
-        )
-    if path.name == 'transcript_full.jsonl' and not path.is_file():
-        path = path.with_name('transcript.jsonl')
-    if (
-        path.name not in ('transcript.jsonl', 'transcript_full.jsonl')
-        or not any(
-            path.with_name('transcript.jsonl')
-            == Path.home()
-            / '.gemini'
-            / a
-            / 'brain'
-            / sid
-            / '.system_generated/logs/transcript.jsonl'
-            for a in ('antigravity', 'antigravity-ide', 'antigravity-cli')
-        )
-        or not path.is_file()
-        or path.resolve() != path
-    ):
+    path = paths.antigravity_transcript(sid, p.get('transcriptPath'))
+    if path is None:
+        return 0
+    if path.name == cfg.AG_FULL_TRANSCRIPT and not path.is_file():
+        path = path.with_name(cfg.AG_TRANSCRIPT)
+    if not path.is_file() or path.resolve() != path:
         return 0
     last = None
     answer = None
-    for line in path.open(encoding='utf-8'):
-        x = json.loads(line)
-        if x.get('type') == 'USER_INPUT' and x.get('source') == 'USER_EXPLICIT':
-            last = x
-            answer = None
-        elif (
-            x.get('type') == 'PLANNER_RESPONSE'
-            and x.get('source') == 'MODEL'
-            and not x.get('tool_calls')
-            and x.get('content')
-        ):
-            answer = x
+    edits = set()
+    calls = deque()
+    with path.open(encoding='utf-8') as transcript:
+        for line in transcript:
+            x = json.loads(line)
+            if x.get('type') == 'USER_INPUT' and x.get('source') == 'USER_EXPLICIT':
+                last = x
+                answer = None
+                edits.clear()
+                calls.clear()
+            elif x.get('type') == 'PLANNER_RESPONSE' and x.get('source') == 'MODEL' and x.get('tool_calls'):
+                calls = deque(x['tool_calls'])
+            elif x.get('type') == 'GENERIC' and calls:
+                call = calls.popleft()
+                if not isinstance(call, dict) or x.get('status') != 'DONE':
+                    continue
+                result = str(x.get('content') or '').splitlines()
+                result = next((line for line in result if not line.startswith(('Created At:', 'Completed At:'))), '')
+                if (call.get('name') in ('write_file', 'edit_file') and
+                        result.startswith(('Created file.', 'Applied ', 'Updated file.', 'Overwrote file.'))):
+                    args = call.get('args')
+                    if isinstance(args, dict) and isinstance(args.get('Path'), str):
+                        edits.add(args['Path'])
+            elif (
+                x.get('type') == 'PLANNER_RESPONSE'
+                and x.get('source') == 'MODEL'
+                and not x.get('tool_calls')
+                and x.get('content')
+            ):
+                answer = x
     if not last or q not in last.get('content', '') or not answer:
         return 0
     rdir = raw_dir()
@@ -167,21 +214,16 @@ def save_ag(p: dict, q: str) -> int:
     links.write(f, data)
     links.build(f, data)
     store.sync_index(rdir)
+    edits.update(changed_paths(p))
+    record_files(f.stem, last['step_index'], edits)
     return len(data)
 
 
 def queue_turn(p: dict, q: str):
     sid = p.get('conversationId', '')
-    if not re.fullmatch('[0-9a-f-]{36}', sid):
+    path = paths.antigravity_transcript(sid, p.get('transcriptPath'))
+    if path is None:
         return
-    path = Path(p.get('transcriptPath', ''))
-    if not path.is_absolute():
-        path = (
-            Path.home()
-            / '.gemini/antigravity/brain'
-            / sid
-            / '.system_generated/logs/transcript.jsonl'
-        )
     bdir = base_dir()
     bdir.mkdir(parents=True, exist_ok=True)
     (bdir / ('.pending-' + sid)).write_text(
@@ -189,7 +231,7 @@ def queue_turn(p: dict, q: str):
     )
 
 
-def flush(only: str = None) -> int:
+def flush(only: str = None, stop=None) -> int:
     total = 0
     bdir = base_dir()
     if not bdir.exists():
@@ -200,7 +242,7 @@ def flush(only: str = None) -> int:
             sid = f.name[9:]
             if only and sid != only:
                 continue
-            n = save_ag(dict(transcriptPath=path, conversationId=sid), q)
+            n = save_ag(dict(stop or {}, transcriptPath=path, conversationId=sid), q)
             if n:
                 total += n
                 f.unlink()
@@ -218,7 +260,8 @@ def codex_stop(p: dict) -> bool:
     for delay in cfg.CODEX_RETRIES:
         if delay:
             time.sleep(delay)
-        sync_codex_sessions()
+        edits = {}
+        sync_codex_sessions(sid, edits)
         if not path.exists():
             continue
         rows = json.loads(path.read_text(encoding='utf-8'))
@@ -227,8 +270,10 @@ def codex_stop(p: dict) -> bool:
             if p.get('turn_id') and t['turn'] != p['turn_id']:
                 continue
             expected = (p.get('last_assistant_message') or '').strip()
-            if any(not expected or rows[k][2].strip() == expected for k in t['answers']):
+            if any(not expected or rows[k][2].strip() == store.redact(expected) for k in t['answers']):
                 store.sync_index(rdir)
+                if not any(store.is_opt_out(rows[key][2]) for key in t['prompts']):
+                    record_files(sid, t['turn'], edits.get(t['turn'], set()).union(changed_paths(p)))
                 return True
             break
     return False
@@ -270,7 +315,7 @@ def handle(p: dict) -> dict:
         for delay in cfg.AG_RETRIES:
             if delay:
                 time.sleep(delay)
-            saved = flush(sid)
+            saved = flush(sid, p)
             if saved:
                 break
         return {}
@@ -296,6 +341,7 @@ def handle(p: dict) -> dict:
 
 
 if __name__ == '__main__':
+    paths.configure_cli()
     saved = 0
     skipped_followup = False
     result = {}
