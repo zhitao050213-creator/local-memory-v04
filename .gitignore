@@ -1,0 +1,18 @@
+# Runtime local memory data (never commit private conversations or SQLite DB)
+data/
+.local-memory/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.live
+*.status
+.pending-*
+.bridge.lock
+PAUSE_AUTO_MEMORY
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
