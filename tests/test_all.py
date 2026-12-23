@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 import bridge
 import decisions as dec
+import dsh_adapter
 import links
 import store
 
@@ -312,10 +313,87 @@ def test_bridge_roundtrip():
                     os.environ[k] = v
 
 
+def test_dsh_adapter():
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp).resolve()
+        ws = td / 'my_dsh_workspace'
+        arch = ws / '对话工作档案'
+        arch.mkdir(parents=True)
+        sess = td / 'dsh_sessions'
+        sess.mkdir()
+        raw_dir = td / 'memdata' / 'raw'
+
+        # 1) Fictional DSH Markdown work archive (with dummy secret to verify redaction)
+        (arch / '2026-12-18_毕业论文仿真参数.md').write_text(
+            '# 毕业论文仿真参数记录\n\n网格尺寸采用 0.25m，火源功率 5MW，参考密钥 sk-1234567890abcdef1234 应被脱敏。\n',
+            encoding='utf-8',
+        )
+        # 2) Fictional DSH JSONL session log
+        (sess / 'session_demo.jsonl').write_text(
+            '\n'.join(
+                [
+                    json.dumps(
+                        {
+                            'id': 'd1',
+                            'role': 'user',
+                            'timestamp': '2026-12-20T09:00:00Z',
+                            'content': '我确认把论文对照实验的样本量从 60 提高到 120。',
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            'id': 'd2',
+                            'role': 'assistant',
+                            'timestamp': '2026-12-20T09:00:30Z',
+                            'content': '明白，已按样本量 120 记录对照实验设计。',
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        st1 = dsh_adapter.sync_dsh(raw_dir, workspace=ws, sessions_dir=sess)
+        assert st1['archives_imported'] == 1 and st1['sessions_imported'] == 1, st1
+        # Idempotent second sync imports 0 new files
+        st2 = dsh_adapter.sync_dsh(raw_dir, workspace=ws, sessions_dir=sess)
+        assert st2['archives_imported'] == 0 and st2['sessions_imported'] == 0, st2
+
+        # Recall from DSH Markdown archive (checks source tag & secret redaction)
+        out_md = dsh_adapter.recall_cli('仿真参数 网格尺寸 火源功率', raw_dir)
+        assert 'DSH档案' in out_md and '0.25m' in out_md
+        assert 'sk-1234567890abcdef1234' not in out_md and '[已脱敏密钥]' in out_md
+
+        # Recall from DSH JSONL session (checks source tag)
+        out_sess = dsh_adapter.recall_cli('对照实验 样本量', raw_dir)
+        assert 'DSH ·' in out_sess and '120' in out_sess
+
+        # Record a verified decision directly backed by the imported DSH session!
+        dsh_files = [f.name for f in raw_dir.glob('dsh-*.json') if not f.name.startswith('dsh-md-')]
+        assert len(dsh_files) == 1
+        dec.record_decision(
+            raw_dir,
+            event_id='DSH-DEC-1',
+            topic='实验样本量',
+            actor='user',
+            kind='confirmed',
+            summary='论文对照实验样本量定为 120',
+            source_file=f'raw/{dsh_files[0]}',
+            message_id='d1',
+            quote='我确认把论文对照实验的样本量从 60 提高到 120',
+            recorded_by='Main-Model',
+        )
+        out_dec = dsh_adapter.recall_cli('继续写对照实验', raw_dir)
+        assert 'DSH-DEC-1｜实验样本量｜现行' in out_dec
+
+
 if __name__ == '__main__':
     test_links_chain()
     test_redaction_and_cleanup()
     test_store_v04_recall()
     test_decisions_abc_guards_and_conflicts()
     test_bridge_roundtrip()
+    test_dsh_adapter()
     print('ALL TESTS PASSED')
