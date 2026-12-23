@@ -1,0 +1,101 @@
+# Local Memory V0.4 · 本地多 AI 跨端记忆与决定账本
+
+一套**纯本地、零云端依赖、零第三方依赖（仅需 Python 3.9+ 标准库）**的 AI 对话记忆框架，用于在 **Antigravity** 与 **Codex** 之间自动共享上下文、动态分层节省 Token，并用本地硬核验机制管理用户的正式决定。
+
+---
+
+## 核心特性
+
+1. **自动读存 & 跨 AI 互通**：通过 Antigravity（`PreInvocation` / `Stop`）和 Codex（`UserPromptSubmit` / `Stop`）本地钩子，提问前自动注入最相关记忆，答完立即归档。
+2. **时期热 / 温 / 冷动态分层（实测约省 98% 历史 Token）**：
+   - **🔴 热记忆**：头名放宽至 2,500 字尽量全文（超长自动附 `原件定位` 指针提醒 AI 按需读全文），次名 950 字；
+   - **🟡 温记忆**：仅注入 ~240 字精简摘要或摘录；
+   - **🔵 冷记忆**：不注入，追问时按需读取原件；
+   - 单次总注入上限 4,500 字，聊到上千轮也不会撑爆预算。
+3. **主模型「正式决定账本」+ 本地硬核验（防误改、防幻觉）**：
+   - 仅允许主模型登记决定，**本地小模型（如千问）无权写入**；
+   - 本地代码强制校验：**证据文件存在 + 原始消息角色匹配 + 原话逐字包含**；
+   - 自动维护 **现行 / 历史（可追溯）/ 待确认（AI 建议）/ 冲突待裁定** 状态，**置顶注入且永不截断**；
+   - 遇到同号异文、多条并发替代同一旧决定、循环替代或目标缺失时自动拦截并置顶报警，交由用户裁定。
+4. **实用止血与防噪机制**：
+   - **精准局部脱敏**：真实密钥（`sk-...`、`ghp_...`、`Bearer`、`?token=`、私钥块）就地打码为 `[已脱敏]`，不再误删普通技术讨论；
+   - **噪声隔离**：自动区分正常对话、联调测试、窗口模板与系统标签；
+   - **防串窗与短句拒答**：按多窗角色优先续接同窗历史；对“好的 / 先做第一步”等无实词短句主动拒答，避免硬凑噪声；
+   - **语音同音纠偏**：纠偏词表仅作用于检索索引，绝不篡改原始对话。
+
+---
+
+## 目录结构
+
+```text
+local-memory-v04/
+├── demo.py            # 30 秒一键演示（纯虚构毕业论文 A→B 替代 + C 待确认 + 安全拦截）
+├── setup_hooks.py     # 一键为你的目标项目生成 Antigravity / Codex 钩子配置
+├── src/
+│   ├── paths.py       # 跨平台路径与文件锁（支持 macOS / Linux / Windows）
+│   ├── links.py       # 提问 ↔ 回复 ↔ 后续反馈双向关联链
+│   ├── store.py       # SQLite 增量索引、脱敏、去噪、语音纠偏、时期热温冷召回
+│   ├── decisions.py   # 主模型决定账本、原文核验、状态机与冲突拦截
+│   ├── bridge.py      # Antigravity / Codex 自动钩子桥接入口
+│   ├── desktop.py     # Codex 桌面端后台监听与备用读取入口
+│   ├── enrich.py      # 可选：用本地 MLX 小模型（如 Qwen 1.5B）离线补线索与摘要
+│   └── memory_ui.py   # 本地 Tkinter 桌面搜索与决定账本查看界面
+└── tests/
+    └── test_all.py    # 全套自动化回归测试
+```
+
+---
+
+## 30 秒快速体验（无需配置任何 API）
+
+```bash
+# 1. 克隆仓库并进入目录
+git clone https://github.com/zhitao050213-creator/local-memory-v04.git
+cd local-memory-v04
+
+# 2. 运行全套自动化测试（应输出 ALL TESTS PASSED）
+python3 tests/test_all.py
+
+# 3. 运行虚构论文交接演示（查看热温冷召回、决定账本与越权拦截）
+python3 demo.py
+```
+
+---
+
+## 接入你自己的项目（Antigravity / Codex）
+
+假设你想给 `/path/to/your-project` 开启自动记忆：
+
+```bash
+# 预览将要生成的钩子配置（不写入文件）
+python3 setup_hooks.py /path/to/your-project --dry-run
+
+# 正式写入 .agents/hooks.json 与 .codex/hooks.json
+python3 setup_hooks.py /path/to/your-project
+```
+
+运行后会：
+1. 在目标项目自动生成 `.agents/hooks.json`（Antigravity）和 `.codex/hooks.json`（Codex）；
+2. 在目标项目创建 `.local-memory/` 存放你的私有原话与 `memory.sqlite`（已自动写入 `.gitignore`，防止误提交）；
+3. 打印一段可直接粘贴进目标项目 `AGENTS.md` 的主模型决定登记与原件回读规则。
+
+> 首次在客户端启用项目级钩子时，请按客户端提示完成一次信任授权。临时不想带记忆时，在提问中加入 **`不带记忆`** 四个字即可跳过检索与归档。
+
+---
+
+## 打开本地桌面查看器（可选）
+
+```bash
+MEMORY_PROJECT_ROOT=/path/to/your-project \
+MEMORY_DATA_DIR=/path/to/your-project/.local-memory \
+python3 src/memory_ui.py
+```
+
+界面支持关键词/同义词检索、勾选显示测试与初始化记录、点击 **「查看决定账本」** 核对正式决定，以及手动复制高亮片段。
+
+---
+
+## 隐私与安全约定
+
+- 所有对话原件与 `memory.sqlite` 均保存在本地被 `.gitignore` 忽略的数据目录中，**请勿将私人原话提交到公开仓库**。
+- 本仓库代码本身不包含任何个人对话、本机绝对路径或凭据。
