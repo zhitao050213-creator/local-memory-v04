@@ -1,12 +1,14 @@
 # Local Memory V0.4 · 本地多 AI 跨端记忆与决定账本
 
-一套**纯本地、零云端依赖、零第三方依赖（仅需 Python 3.9+ 标准库）**的 AI 对话记忆框架，用于在 **Antigravity** 与 **Codex** 之间自动共享上下文、动态分层节省 Token，并用本地硬核验机制管理用户的正式决定。
+一套**纯本地、零云端依赖、零第三方依赖（仅需 Python 3.9+ 标准库）**的 AI 对话记忆框架，用于在 **Antigravity**、**Codex** 与 **DSH 工作区**之间共享上下文、动态分层节省 Token，并用本地硬核验机制管理用户的正式决定。
 
 ---
 
 ## 核心特性
 
-1. **自动读存 & 跨 AI 互通**：通过 Antigravity（`PreInvocation` / `Stop`）和 Codex（`UserPromptSubmit` / `Stop`）本地钩子，提问前自动注入最相关记忆，答完立即归档。
+1. **三端互通（Antigravity / Codex / DSH）**：
+   - Antigravity（`PreInvocation` / `Stop`）与 Codex（`UserPromptSubmit` / `Stop`）支持原生本地钩子自动读存；
+   - **DSH 工作区**通过 `src/dsh_adapter.py` 兼容导入 `对话工作档案/*.md` 与 JSON/JSONL 会话日志，支持定时增量同步与 `AGENTS.md` 回答前检索，与 Codex / Antigravity 共享同一个 `memory.sqlite`。
 2. **时期热 / 温 / 冷动态分层（实测约省 98% 历史 Token）**：
    - **🔴 热记忆**：头名放宽至 2,500 字尽量全文（超长自动附 `原件定位` 指针提醒 AI 按需读全文），次名 950 字；
    - **🟡 温记忆**：仅注入 ~240 字精简摘要或摘录；
@@ -38,6 +40,7 @@ local-memory-v04/
 │   ├── decisions.py   # 主模型决定账本、原文核验、状态机与冲突拦截
 │   ├── bridge.py      # Antigravity / Codex 自动钩子桥接入口
 │   ├── desktop.py     # Codex 桌面端后台监听与备用读取入口
+│   ├── dsh_adapter.py # DSH 工作区 Markdown 档案 & 会话日志适配、定时同步与 CLI 检索
 │   ├── enrich.py      # 可选：用本地 MLX 小模型（如 Qwen 1.5B）离线补线索与摘要
 │   └── memory_ui.py   # 本地 Tkinter 桌面搜索与决定账本查看界面
 └── tests/
@@ -80,6 +83,28 @@ python3 setup_hooks.py /path/to/your-project
 3. 打印一段可直接粘贴进目标项目 `AGENTS.md` 的主模型决定登记与原件回读规则。
 
 > 首次在客户端启用项目级钩子时，请按客户端提示完成一次信任授权。临时不想带记忆时，在提问中加入 **`不带记忆`** 四个字即可跳过检索与归档。
+
+---
+
+## 接入 DSH 工作区（支持 Markdown 档案与会话日志）
+
+DSH 没有内置 `hooks.json`，因此通过 `src/dsh_adapter.py`（增量同步 + 回答前 CLI 检索 + `AGENTS.md` 规则）与 Antigravity / Codex 共享同一套记忆库与正式决定账本：
+
+```bash
+# 1. 一键导入 DSH 工作区里的「对话工作档案/*.md」（可额外用 --sessions 指定 DSH JSON/JSONL 会话目录）
+MEMORY_PROJECT_ROOT=/path/to/your-dsh-workspace \
+MEMORY_DATA_DIR=/path/to/your-dsh-workspace/.local-memory \
+python3 src/dsh_adapter.py sync --workspace /path/to/your-dsh-workspace
+
+# 2. 按需启动后台每 20 秒增量同步（只扫修改过的文件，不改动原始档案）
+MEMORY_PROJECT_ROOT=/path/to/your-dsh-workspace \
+MEMORY_DATA_DIR=/path/to/your-dsh-workspace/.local-memory \
+python3 src/dsh_adapter.py watch --workspace /path/to/your-dsh-workspace --interval 20
+
+# 3. 回答前按当前问题检索热/温记忆与置顶决定（可写入 DSH 工作区的 AGENTS.md 让主模型自动调用）
+MEMORY_DATA_DIR=/path/to/your-dsh-workspace/.local-memory \
+python3 src/dsh_adapter.py recall "你的问题关键词"
+```
 
 ---
 
