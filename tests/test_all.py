@@ -463,6 +463,14 @@ def test_v045_fts5_private_and_progressive_lookup():
         clue_hits = store.search_index('幻灯片框架', raw_dir)
         assert clue_hits and clue_hits[0]['turn_uid'] == t_uid
 
+        # A first hot result survives a zero budget on both retrieval paths.
+        for include_noise in (False, True):
+            hits = store.query_memory(
+                '误差棒规范', raw_dir, include_non_normal=include_noise, max_chars=0
+            )
+            assert len(hits) == 1 and hits[0][0].startswith('热记忆')
+            assert '误差棒规范' in str(hits) and '绝密参数Z7766' not in str(hits)
+
         idx_hits = store.search_index('误差棒规范 方案 B', raw_dir, limit=5)
         assert idx_hits and idx_hits[0]['turn_uid'].endswith('#p2')
         tl = store.get_timeline(idx_hits[0]['turn_uid'], raw_dir, before=1, after=1)
@@ -477,7 +485,19 @@ def test_v045_fts5_private_and_progressive_lookup():
         assert 'error' in store.get_entry('../secret.json', raw_dir, '1')
 
 
+def test_gui_snapshot():
+    # Equal scores prefer later messages. Preserve original offsets and heat labels.
+    docs = [('标题', '。' * 370 + '误差棒', str(i)) for i in range(10)]
+    with tempfile.TemporaryDirectory() as tmp:
+        hits = store.search_for_ui('误差棒', Path(tmp), chunk_index=store.build_chunks(docs))
+        assert hits == [
+            ('热' if rank < 3 else '温', 9 - rank, 300, '。' * 70 + '误差棒')
+            for rank in range(8)
+        ]
+
+
 if __name__ == '__main__':
+    test_gui_snapshot()
     test_links_chain()
     test_redaction_and_cleanup()
     test_store_v04_recall()

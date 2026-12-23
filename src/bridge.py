@@ -1,7 +1,6 @@
 """Project-scoped Codex and Antigravity prompt bridge. Pure local execution, no network calls."""
 import datetime
 import json
-import os
 import re
 import sys
 import time
@@ -9,12 +8,12 @@ from pathlib import Path
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config as cfg
 import links
 import paths
 import store
 
 MARK = store.MARK
-sensitive = store.OPT_OUT_RE
 
 
 def base_dir() -> Path:
@@ -216,7 +215,7 @@ def codex_stop(p: dict) -> bool:
         return False
     rdir = raw_dir()
     path = rdir / (sid + '.json')
-    for delay in (0, 0.12, 0.3, 0.6, 1):
+    for delay in cfg.CODEX_RETRIES:
         if delay:
             time.sleep(delay)
         sync_codex_sessions()
@@ -268,7 +267,7 @@ def handle(p: dict) -> dict:
             return {}
         if not (base_dir() / ('.pending-' + sid)).exists() and q and not store.is_opt_out(q):
             queue_turn(p, q)
-        for delay in (0, 0.15, 0.35, 0.65):
+        for delay in cfg.AG_RETRIES:
             if delay:
                 time.sleep(delay)
             saved = flush(sid)

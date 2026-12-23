@@ -1,12 +1,11 @@
 """Local desktop Tkinter GUI for browsing memories, Hot/Warm search results, and the Decision Ledger."""
-import collections
 import json
-import math
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config as cfg
 import bridge
 import decisions
 import links
@@ -58,48 +57,6 @@ def load_records(raw_dir: Path, include_noise: bool = False):
             )
 
 
-def build_chunks(docs):
-    chunks = []
-    df = collections.Counter()
-    for i, (title, body, src) in enumerate(docs):
-        for start in range(0, len(body), 300):
-            part = body[start : start + 360]
-            if not part.strip():
-                continue
-            ts = store.extract_terms(part, drop_stop=False)
-            df.update(ts.keys())
-            chunks.append((i, start, part, ts))
-    return chunks, {t: math.log(1 + (len(chunks) - n + 0.5) / (n + 0.5)) for t, n in df.items()}
-
-
-def rank_chunks(q: str, db):
-    chunks, w = db
-    keys = store.extract_terms(q, drop_stop=False)
-    norm_q = store.normalize_text(q)
-    candidates = []
-    for i, start, s, t in chunks:
-        score = sum(
-            w[k] * t[k] * 2.2 / (t[k] + 1.2 * (0.45 + 0.55 * len(s) / 180))
-            for k in keys
-            if k in t
-        )
-        if norm_q and norm_q in store.normalize_text(s):
-            score += 4
-        if score:
-            candidates.append((score, i, start, s))
-    candidates.sort(reverse=True)
-    out = []
-    seen = set()
-    for _, i, j, s in candidates:
-        if i in seen:
-            continue
-        seen.add(i)
-        out.append(('热' if len(out) < 3 else '温', i, j, s))
-        if len(out) == 8:
-            break
-    return out
-
-
 def app():
     import tkinter as tk
     from tkinter import ttk
@@ -107,38 +64,41 @@ def app():
 
     raw_dir = paths.raw_dir()
     win = tk.Tk()
-    win.title('本地记忆 V0.4 · 检索与决定账本')
-    win.geometry('1050x720')
-    win.minsize(820, 520)
-    box = ttk.Frame(win, padding=18)
+    win.title(f'本地记忆 {cfg.VERSION} · 检索与决定账本')
+    win.geometry(cfg.GEOMETRY)
+    win.minsize(*cfg.MIN_SIZE)
+    box = ttk.Frame(win, padding=cfg.PADDING)
     box.pack(fill='both', expand=True)
-    ttk.Label(box, text='本地对话记忆系统（V0.4）', font=('PingFang SC', 20, 'bold')).pack(anchor='w')
+    ttk.Label(box, text=f'本地对话记忆系统（{cfg.VERSION}）', font=cfg.TITLE_FONT).pack(anchor='w')
     ttk.Label(
         box,
-        text='纯本机检索 · 前 3 条为热，随后 5 条为温，其余冷藏。点击「查看决定账本」可核对正式决定与原话依据。',
-    ).pack(anchor='w', pady=5)
+        text=f'纯本机检索 · 前 {cfg.UI_HOT} 条为热，随后 {cfg.UI_LIMIT - cfg.UI_HOT} 条为温，其余冷藏。点击「查看决定账本」可核对正式决定与原话依据。',
+    ).pack(anchor='w', pady=cfg.HINT_GAP)
 
     row = ttk.Frame(box)
     row.pack(fill='x')
     q = tk.StringVar(value='实验方案')
-    entry = ttk.Entry(row, textvariable=q, font=('PingFang SC', 14))
+    entry = ttk.Entry(row, textvariable=q, font=cfg.INPUT_FONT)
     entry.pack(side='left', fill='x', expand=True)
 
     opts = ttk.Frame(box)
-    opts.pack(fill='x', pady=6)
+    opts.pack(fill='x', pady=cfg.OPTION_GAP)
     mine, show_noise = tk.BooleanVar(), tk.BooleanVar()
     status = tk.StringVar()
     ttk.Label(box, textvariable=status).pack(anchor='w')
 
     split = ttk.Panedwindow(box, orient='horizontal')
-    split.pack(fill='both', expand=True, pady=9)
+    split.pack(fill='both', expand=True, pady=cfg.PANEL_GAP)
     tree = ttk.Treeview(split, columns=('hit',), show='headings', selectmode='browse')
     tree.heading('hit', text='相关记忆 · 点选查看完整问答')
-    tree.column('hit', width=320)
+    tree.column('hit', width=cfg.LIST_WIDTH)
     split.add(tree, weight=1)
-    content = ScrolledText(split, width=50, wrap='char', font=('PingFang SC', 13), padx=12, pady=12, spacing3=5)
+    content = ScrolledText(
+        split, width=cfg.TEXT_WIDTH, wrap='char', font=cfg.BODY_FONT,
+        padx=cfg.TEXT_PAD, pady=cfg.TEXT_PAD, spacing3=cfg.LINE_GAP,
+    )
     split.add(content.master, weight=3)
-    content.tag_config('match', background='#ffedba', foreground='#222222')
+    content.tag_config('match', background=cfg.MATCH_BG, foreground=cfg.MATCH_FG)
 
     bar = ttk.Frame(box)
     bar.pack(fill='x')
@@ -194,9 +154,9 @@ def app():
             for d in load_records(raw_dir, include_noise=show_noise.get())
             if not mine.get() or ' · 用户 · ' in d[0]
         ]
-        db = build_chunks(docs)
+        db = store.build_chunks(docs)
         t0 = time.perf_counter()
-        hits = rank_chunks(text, db)
+        hits = store.search_for_ui(text, raw_dir, chunk_index=db)
         ms = (time.perf_counter() - t0) * 1000
         for k, (level, i, _, _) in enumerate(hits):
             tree.insert('', 'end', iid=str(k), values=(level + '   ' + docs[i][0],))

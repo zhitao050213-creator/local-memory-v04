@@ -13,6 +13,7 @@ from pathlib import Path
 _DIR = str(Path(__file__).resolve().parent)
 if _DIR not in sys.path:
     sys.path.insert(0, _DIR)
+import config as cfg
 import links
 import paths
 
@@ -158,7 +159,7 @@ def extract_terms(text: str, drop_stop: bool = False) -> collections.Counter:
     c = collections.Counter()
     for word in re.findall(r'[一-鿿]+|[a-z0-9]+', normalize_text(text)):
         if word.isascii():
-            if len(word) >= 2 and (not drop_stop or word not in STOP_TERMS):
+            if len(word) >= cfg.MIN_TERM and (not drop_stop or word not in STOP_TERMS):
                 c[word] += 1
         elif len(word) == 1:
             if not drop_stop:
@@ -171,7 +172,7 @@ def extract_terms(text: str, drop_stop: bool = False) -> collections.Counter:
     return c
 
 
-def clean_qwen_text(text: str, max_len: int = 160) -> str:
+def clean_qwen_text(text: str, max_len: int = cfg.QWEN_LIMIT) -> str:
     """Clean repetition loops and prompt-echo artifacts from small local models."""
     if not text:
         return ''
@@ -202,7 +203,7 @@ def clean_qwen_text(text: str, max_len: int = 160) -> str:
 
 def infer_window_tag(rows: dict) -> str:
     ordered = sorted(rows.items(), key=lambda kv: kv[1][0])
-    head_text = '\n'.join(b[:600] for _, (_, r, b) in ordered[:4] if r != '进度')
+    head_text = '\n'.join(b[:cfg.TAG_HEAD] for _, (_, r, b) in ordered[:cfg.TAG_ROWS] if r != '进度')
     best = None
     for tag, pat in WINDOW_PATTERNS:
         m = pat.search(head_text)
@@ -214,7 +215,7 @@ def infer_window_tag(rows: dict) -> str:
         if r == '进度':
             continue
         for tag, pat in WINDOW_PATTERNS:
-            if pat.search(b[:300]):
+            if pat.search(b[:cfg.TAG_SAMPLE]):
                 return tag
     return '通用'
 
@@ -243,12 +244,12 @@ def parse_timestamp(ts: str) -> float:
 
 
 def to_fts_tokens(text: str) -> str:
-    """Pre-tokenize Chinese bigrams & ASCII words with TF cap=6 for SQLite FTS5 unicode61."""
+    """Pre-tokenize Chinese bigrams & ASCII words with capped term frequency for SQLite FTS5 unicode61."""
     tc = extract_terms(text, drop_stop=True)
     tokens = []
     for term, cnt in tc.items():
-        if len(term) >= 2:
-            tokens.extend([term] * min(6, cnt))
+        if len(term) >= cfg.MIN_TERM:
+            tokens.extend([term] * min(cfg.TF_CAP, cnt))
     return ' '.join(tokens)
 
 
@@ -294,11 +295,11 @@ def _ensure_fts5(conn: sqlite3.Connection) -> bool:
 def refresh_corpus_meta(conn: sqlite3.Connection) -> None:
     """Cache normal turn count & average searchable length in meta table for O(1) query lookup."""
     row = conn.execute(
-        "SELECT COUNT(*) AS n, AVG(MAX(20, LENGTH(clue) + LENGTH(summary) + LENGTH(prompt_clean) + LENGTH(answer_clean))) AS avg_len "
+        f"SELECT COUNT(*) AS n, AVG(MAX({cfg.MIN_DOC}, LENGTH(clue) + LENGTH(summary) + LENGTH(prompt_clean) + LENGTH(answer_clean))) AS avg_len "
         "FROM turns WHERE category = 'normal'"
     ).fetchone()
     n_docs = int(row['n'] or 0)
-    avg_len = float(row['avg_len'] or 200.0)
+    avg_len = float(row['avg_len'] or cfg.DEFAULT_AVG)
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('n_docs', ?)", (str(n_docs),))
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('avg_len', ?)", (f'{avg_len:.4f}',))
 
@@ -565,11 +566,11 @@ def sync_index(raw_dir: Path) -> dict:
                 need_new_period = (
                     not cur_period_id
                     or cat != cur_period_cat
-                    or cur_period_count >= 4
+                    or cur_period_count >= cfg.PERIOD_TURNS
                     or (
                         ts_val > 0
                         and cur_period_end_ts > 0
-                        and abs(ts_val - cur_period_end_ts) > 1800
+                        and abs(ts_val - cur_period_end_ts) > cfg.PERIOD_SECONDS
                     )
                 )
                 if need_new_period:
@@ -676,7 +677,7 @@ def sync_index(raw_dir: Path) -> dict:
     return stats
 
 
-def _best_excerpt(text: str, keys: list, max_len: int = 360) -> str:
+def _best_excerpt(text: str, keys: list, max_len: int = cfg.EXCERPT) -> str:
     if not text or len(text) <= max_len:
         return text
     low = normalize_text(text)
@@ -708,13 +709,13 @@ def _format_turn_context(
         parts.append(['检索线索', row['clue']])
 
     if level == '热':
-        p_cap = 800 if is_primary_hot else 500
-        a_cap = 2500 if is_primary_hot else 950
+        p_cap = cfg.PRIMARY_PROMPT if is_primary_hot else cfg.HOT_PROMPT
+        a_cap = cfg.PRIMARY_ANSWER if is_primary_hot else cfg.HOT_ANSWER
         if prev_row and REVERSE_CUE_RE.search(row['prompt_clean']):
             if prev_row['prompt_clean'] and prev_row['prompt_clean'].strip() != q_stripped:
-                parts.append(['上一轮提问', prev_row['prompt_clean'][:240]])
+                parts.append(['上一轮提问', prev_row['prompt_clean'][:cfg.ADJACENT_PROMPT]])
             if prev_row['answer_clean']:
-                parts.append(['上一轮 AI 回复', prev_row['answer_clean'][:320]])
+                parts.append(['上一轮 AI 回复', prev_row['answer_clean'][:cfg.PREVIOUS_ANSWER]])
         if row['prompt_clean'] and row['prompt_clean'].strip() != q_stripped:
             parts.append(['我的提问', row['prompt_clean'][:p_cap]])
         if row['answer_clean']:
@@ -728,16 +729,16 @@ def _format_turn_context(
                     ]
                 )
         if row['next_user_clean'] and row['next_user_clean'].strip() != q_stripped:
-            parts.append(['下一轮用户原话（可能是反馈，也可能是新任务）', row['next_user_clean'][:240]])
+            parts.append(['下一轮用户原话（可能是反馈，也可能是新任务）', row['next_user_clean'][:cfg.ADJACENT_PROMPT]])
     else:
         if row['prompt_clean'] and row['prompt_clean'].strip() != q_stripped:
-            parts.append(['我的提问', row['prompt_clean'][:180]])
+            parts.append(['我的提问', row['prompt_clean'][:cfg.WARM_PROMPT]])
         if row['summary']:
-            parts.append(['温记忆摘要', row['summary'][:240]])
+            parts.append(['温记忆摘要', row['summary'][:cfg.WARM_SUMMARY]])
         elif row['answer_clean']:
-            parts.append(['温记忆摘录', _best_excerpt(row['answer_clean'], keys, max_len=240)])
+            parts.append(['温记忆摘录', _best_excerpt(row['answer_clean'], keys, max_len=cfg.WARM_SUMMARY)])
         if row['next_user_clean'] and row['next_user_clean'].strip() != q_stripped:
-            parts.append(['后续用户原话', row['next_user_clean'][:140]])
+            parts.append(['后续用户原话', row['next_user_clean'][:cfg.WARM_FOLLOWUP]])
 
     return title, parts
 
@@ -755,46 +756,17 @@ def _detect_current_window(conn: sqlite3.Connection, current_session_id: str) ->
     return ''
 
 
-def _query_memory_fts5(
-    conn: sqlite3.Connection,
-    q_stripped: str,
-    raw_dir: Path,
-    current_session_id: str,
-    max_chars: int,
-    picks: list,
-    coarse_limit: int = 100,
-) -> list:
-    """Two-stage FTS5 funnel:
-    Stage 1: SQLite FTS5 bm25() coarse retrieval + fts5vocab exact global DF + sibling period completion.
-    Stage 2: Exact V0.4 fine scoring, period Hot/Warm/Cold stratification, and 4500-char budget.
-    """
-    current_window = _detect_current_window(conn, current_session_id)
-    is_recent = bool(RECENT_CUE_RE.search(q_stripped))
-    q_terms = extract_terms(q_stripped, drop_stop=True)
-    keys = [k for k in q_terms.keys() if len(k) >= 2]
-    specific_keys = [k for k in keys if k not in WEAK_GENERIC_TERMS]
-
+def _make_add_turn(picks, q_stripped, max_chars, previous):
+    """Share deduplication and budget across recent and ranked hits per query."""
     seen_uids = set()
     used_chars = 0
     hot_turn_count = 0
-    prev_cache = {}
-
-    def get_prev(uid: str):
-        if not uid:
-            return None
-        if uid not in prev_cache:
-            prev_cache[uid] = conn.execute('SELECT * FROM turns WHERE turn_uid = ?', (uid,)).fetchone()
-        return prev_cache[uid]
 
     def try_add(row: sqlite3.Row, level: str, active_keys: list) -> bool:
         nonlocal used_chars, hot_turn_count
         if row['turn_uid'] in seen_uids:
             return False
-        prev_row = (
-            get_prev(row['prev_turn_uid'])
-            if row['prev_turn_uid'] and REVERSE_CUE_RE.search(row['prompt_clean'])
-            else None
-        )
+        prev_row = previous(row)
         is_primary_hot = level == '热' and hot_turn_count == 0
         title, parts = _format_turn_context(
             row, level, active_keys, q_stripped, prev_row, is_primary_hot=is_primary_hot
@@ -811,12 +783,164 @@ def _query_memory_fts5(
             hot_turn_count += 1
         return True
 
+    return try_add
+
+
+def _idf(total, frequency):
+    return math.log(1.0 + (total - frequency + 0.5) / (frequency + 0.5))
+
+
+def _document(row):
+    text = ' '.join(part for part in (
+        row['clue'], row['summary'], row['prompt_clean'], row['answer_clean']
+    ) if part)
+    return extract_terms(text, drop_stop=True), max(cfg.MIN_DOC, len(text))
+
+
+def _score_and_stratify(
+    valid_rows, documents, *, q_stripped, current_window, keys, specific_keys,
+    avg_len, idf, period_sizes, picks, try_add,
+):
+    """FTS uses corpus statistics and full period sizes, fallback uses eligible rows."""
+    norm_q = normalize_text(q_stripped)
+    turn_scores = []
+    turn_hit_keys = []
+    for r, (tc, doc_len) in zip(valid_rows, documents):
+        matched = [k for k in keys if k in tc]
+        if not matched:
+            turn_scores.append(0.0)
+            turn_hit_keys.append(set())
+            continue
+        matched_specific = [k for k in matched if k not in WEAK_GENERIC_TERMS]
+        score = 0.0
+        for k in matched:
+            tf = min(cfg.TF_CAP, tc[k])
+            denom = tf + cfg.K1 * (cfg.LENGTH_BASE + cfg.LENGTH_WEIGHT * (doc_len / avg_len))
+            weight = idf.get(k, 1.0) * (cfg.SPECIFIC_WEIGHT if k not in WEAK_GENERIC_TERMS else cfg.GENERIC_WEIGHT)
+            score += weight * (tf * cfg.TF_SCALE) / denom
+        if r['clue']:
+            clue_terms = extract_terms(r['clue'], drop_stop=True)
+            clue_hits = sum(1 for k in matched if k in clue_terms)
+            if clue_hits:
+                score += cfg.CLUE_BONUS * clue_hits
+        if len(norm_q) >= cfg.PHRASE_MIN and norm_q in normalize_text(r['prompt_clean'] + ' ' + r['answer_clean']):
+            score += cfg.PHRASE_BONUS
+        if current_window and r['window_tag'] == current_window:
+            score *= cfg.WINDOW_WEIGHT
+
+        min_specific_needed = 1 if specific_keys else 0
+        if len(matched_specific) < min_specific_needed:
+            score = 0.0
+        elif (
+            len(specific_keys) >= cfg.MULTI_KEY_MIN
+            and len(matched_specific) == 1
+            and not any(len(k) >= cfg.LONG_KEY for k in matched_specific)
+        ):
+            if idf.get(matched_specific[0], 0.0) < cfg.SINGLE_IDF_MIN:
+                score = 0.0
+
+        turn_scores.append(score)
+        turn_hit_keys.append(set(matched))
+
+    period_turns = collections.defaultdict(list)
+    for idx, r in enumerate(valid_rows):
+        period_turns[r['period_id']].append(idx)
+
+    hot_periods = []
+    warm_periods = []
+    for pid, idxs in period_turns.items():
+        pos_idxs = [i for i in idxs if turn_scores[i] > 0]
+        if not pos_idxs:
+            continue
+        best_turn_score = max(turn_scores[i] for i in pos_idxs)
+        p_len = max(len(idxs), period_sizes.get(pid, len(idxs)))
+        p_score = sum(turn_scores[i] for i in pos_idxs) / math.sqrt(p_len)
+        union_hits = set().union(*(turn_hit_keys[i] for i in pos_idxs))
+        specific_hits = [k for k in union_hits if k not in WEAK_GENERIC_TERMS]
+        if best_turn_score < cfg.WARM_MIN:
+            continue
+        is_hot = (
+            best_turn_score >= cfg.HOT_MIN
+            or len(specific_hits) >= cfg.HOT_HITS
+            or (len(specific_keys) == 1 and len(specific_hits) == 1 and best_turn_score >= cfg.SINGLE_HOT_MIN)
+        )
+        entry = (p_score, best_turn_score, pid, pos_idxs)
+        if is_hot:
+            hot_periods.append(entry)
+        else:
+            warm_periods.append(entry)
+
+    hot_periods.sort(reverse=True)
+    warm_periods.sort(reverse=True)
+
+    base_count = len(picks)
+    hot_added = 0
+    for _, _, pid, pos_idxs in hot_periods[:cfg.HOT_PERIODS]:
+        ranked_turns = sorted(pos_idxs, key=lambda i: turn_scores[i], reverse=True)
+        if try_add(valid_rows[ranked_turns[0]], '热', keys):
+            hot_added += 1
+        if (
+            hot_added == 1
+            and len(ranked_turns) > 1
+            and turn_scores[ranked_turns[1]] >= cfg.SECOND_HOT_MIN
+            and (len(picks) - base_count) < cfg.RANKED_LIMIT
+        ):
+            try_add(valid_rows[ranked_turns[1]], '热', keys)
+        if (len(picks) - base_count) >= cfg.RANKED_LIMIT:
+            break
+
+    if (len(picks) - base_count) < cfg.RANKED_LIMIT:
+        warm_pool = warm_periods if warm_periods else hot_periods[cfg.HOT_PERIODS:]
+        for _, _, pid, pos_idxs in warm_pool[:cfg.WARM_PERIODS]:
+            best_i = max(pos_idxs, key=lambda i: turn_scores[i])
+            try_add(valid_rows[best_i], '温', keys)
+            if (len(picks) - base_count) >= cfg.RANKED_LIMIT:
+                break
+
+    return picks
+
+
+def _query_memory_fts5(
+    conn: sqlite3.Connection,
+    q_stripped: str,
+    raw_dir: Path,
+    current_session_id: str,
+    max_chars: int,
+    picks: list,
+    coarse_limit: int = cfg.COARSE_LIMIT,
+) -> list:
+    """Two-stage FTS5 funnel:
+    Stage 1: SQLite FTS5 bm25() coarse retrieval + fts5vocab exact global DF + sibling period completion.
+    Stage 2: Exact V0.4 fine scoring, period Hot/Warm/Cold stratification, and shared character budget.
+    """
+    current_window = _detect_current_window(conn, current_session_id)
+    is_recent = bool(RECENT_CUE_RE.search(q_stripped))
+    q_terms = extract_terms(q_stripped, drop_stop=True)
+    keys = [k for k in q_terms.keys() if len(k) >= cfg.MIN_TERM]
+    specific_keys = [k for k in keys if k not in WEAK_GENERIC_TERMS]
+
+    prev_cache = {}
+
+    def get_prev(uid: str):
+        if not uid:
+            return None
+        if uid not in prev_cache:
+            prev_cache[uid] = conn.execute('SELECT * FROM turns WHERE turn_uid = ?', (uid,)).fetchone()
+        return prev_cache[uid]
+
+    def previous(row):
+        if row['prev_turn_uid'] and REVERSE_CUE_RE.search(row['prompt_clean']):
+            return get_prev(row['prev_turn_uid'])
+        return None
+
+    try_add = _make_add_turn(picks, q_stripped, max_chars, previous)
+
     if is_recent:
         chosen = None
         if current_window:
             for r in conn.execute(
                 "SELECT * FROM turns WHERE category = 'normal' AND window_tag = ? AND answer_clean != '' "
-                "ORDER BY ts DESC, turn_seq DESC LIMIT 4",
+                f"ORDER BY ts DESC, turn_seq DESC LIMIT {cfg.RECENT_LIMIT}",
                 (current_window,),
             ):
                 if r['prompt_raw'].strip() != q_stripped and MARK not in r['prompt_raw'] and MARK not in r['answer_raw']:
@@ -825,7 +949,7 @@ def _query_memory_fts5(
         if chosen is None:
             for r in conn.execute(
                 "SELECT * FROM turns WHERE category = 'normal' AND answer_clean != '' "
-                "ORDER BY ts DESC, turn_seq DESC LIMIT 4"
+                f"ORDER BY ts DESC, turn_seq DESC LIMIT {cfg.RECENT_LIMIT}"
             ):
                 if r['prompt_raw'].strip() != q_stripped and MARK not in r['prompt_raw'] and MARK not in r['answer_raw']:
                     chosen = r
@@ -840,21 +964,21 @@ def _query_memory_fts5(
     n_docs = int(meta.get('n_docs', '0'))
     if n_docs == 0:
         return picks
-    avg_len = max(20.0, float(meta.get('avg_len', '200.0')))
+    avg_len = max(float(cfg.MIN_DOC), float(meta.get('avg_len', cfg.DEFAULT_AVG)))
 
     placeholders = ','.join('?' for _ in keys)
     df_map = {
         r['term']: r['doc']
         for r in conn.execute(f'SELECT term, doc FROM turns_fts_vocab WHERE term IN ({placeholders})', keys)
     }
-    idf_floor = 0.9 if n_docs < 5 else 0.0
+    idf_floor = cfg.IDF_FLOOR if n_docs < cfg.SMALL_CORPUS else 0.0
     idf = {
-        t: max(idf_floor, math.log(1.0 + (n_docs - df_map.get(t, 0) + 0.5) / (df_map.get(t, 0) + 0.5)))
+        t: max(idf_floor, _idf(n_docs, df_map.get(t, 0)))
         for t in keys
     }
 
     ranked_specific = sorted(specific_keys, key=lambda k: idf.get(k, 0.0), reverse=True)
-    match_expr = ' OR '.join(_quote_fts_term(k) for k in ranked_specific[:40])
+    match_expr = ' OR '.join(_quote_fts_term(k) for k in ranked_specific[:cfg.MATCH_TERMS])
 
     cand_rows = conn.execute(
         """
@@ -863,15 +987,15 @@ def _query_memory_fts5(
         JOIN turns t ON t.turn_uid = turns_fts.turn_uid
         WHERE turns_fts MATCH ?
           AND t.category = 'normal'
-        ORDER BY bm25(turns_fts, 0.0, 2.0, 1.0, 1.0, 1.0) ASC
+        ORDER BY bm25(turns_fts, ?, ?, ?, ?, ?) ASC
         LIMIT ?
         """,
-        (match_expr, coarse_limit),
+        (match_expr, *cfg.RECALL_WEIGHTS, coarse_limit),
     ).fetchall()
 
     top_pids = []
     seen_p = set()
-    for r in cand_rows[:40]:
+    for r in cand_rows[:cfg.SIBLING_SEEDS]:
         pid = r['period_id']
         if pid not in seen_p:
             seen_p.add(pid)
@@ -907,107 +1031,12 @@ def _query_memory_fts5(
         )
     }
 
-    norm_q = normalize_text(q_stripped)
-    turn_scores = []
-    turn_hit_keys = []
-    for r in valid_rows:
-        search_text = ' '.join(
-            part for part in (r['clue'], r['summary'], r['prompt_clean'], r['answer_clean']) if part
-        )
-        tc = extract_terms(search_text, drop_stop=True)
-        doc_len = max(20, len(search_text))
-        matched = [k for k in keys if k in tc]
-        if not matched:
-            turn_scores.append(0.0)
-            turn_hit_keys.append(set())
-            continue
-        matched_specific = [k for k in matched if k not in WEAK_GENERIC_TERMS]
-        score = 0.0
-        for k in matched:
-            tf = min(6, tc[k])
-            denom = tf + 1.2 * (0.45 + 0.55 * (doc_len / avg_len))
-            weight = idf.get(k, 1.0) * (1.25 if k not in WEAK_GENERIC_TERMS else 0.55)
-            score += weight * (tf * 2.2) / denom
-        if r['clue']:
-            clue_terms = extract_terms(r['clue'], drop_stop=True)
-            clue_hits = sum(1 for k in matched if k in clue_terms)
-            if clue_hits:
-                score += 0.9 * clue_hits
-        if len(norm_q) >= 4 and norm_q in normalize_text(r['prompt_clean'] + ' ' + r['answer_clean']):
-            score += 3.5
-        if current_window and r['window_tag'] == current_window:
-            score *= 1.12
-
-        min_specific_needed = 1 if specific_keys else 0
-        if len(matched_specific) < min_specific_needed:
-            score = 0.0
-        elif (
-            len(specific_keys) >= 3
-            and len(matched_specific) == 1
-            and not any(len(k) >= 4 for k in matched_specific)
-        ):
-            if idf.get(matched_specific[0], 0.0) < 1.8:
-                score = 0.0
-
-        turn_scores.append(score)
-        turn_hit_keys.append(set(matched))
-
-    period_turns = collections.defaultdict(list)
-    for idx, r in enumerate(valid_rows):
-        period_turns[r['period_id']].append(idx)
-
-    hot_periods = []
-    warm_periods = []
-    for pid, idxs in period_turns.items():
-        pos_idxs = [i for i in idxs if turn_scores[i] > 0]
-        if not pos_idxs:
-            continue
-        best_turn_score = max(turn_scores[i] for i in pos_idxs)
-        p_len = max(len(idxs), period_sizes.get(pid, len(idxs)))
-        p_score = sum(turn_scores[i] for i in pos_idxs) / math.sqrt(p_len)
-        union_hits = set().union(*(turn_hit_keys[i] for i in pos_idxs))
-        specific_hits = [k for k in union_hits if k not in WEAK_GENERIC_TERMS]
-        if best_turn_score < 1.35:
-            continue
-        is_hot = (
-            best_turn_score >= 3.2
-            or len(specific_hits) >= 2
-            or (len(specific_keys) == 1 and len(specific_hits) == 1 and best_turn_score >= 2.0)
-        )
-        entry = (p_score, best_turn_score, pid, pos_idxs)
-        if is_hot:
-            hot_periods.append(entry)
-        else:
-            warm_periods.append(entry)
-
-    hot_periods.sort(reverse=True)
-    warm_periods.sort(reverse=True)
-
-    base_count = len(picks)
-    hot_added = 0
-    for _, _, pid, pos_idxs in hot_periods[:2]:
-        ranked_turns = sorted(pos_idxs, key=lambda i: turn_scores[i], reverse=True)
-        if try_add(valid_rows[ranked_turns[0]], '热', keys):
-            hot_added += 1
-        if (
-            hot_added == 1
-            and len(ranked_turns) > 1
-            and turn_scores[ranked_turns[1]] >= 2.8
-            and (len(picks) - base_count) < 3
-        ):
-            try_add(valid_rows[ranked_turns[1]], '热', keys)
-        if (len(picks) - base_count) >= 3:
-            break
-
-    if (len(picks) - base_count) < 3:
-        warm_pool = warm_periods if warm_periods else hot_periods[2:]
-        for _, _, pid, pos_idxs in warm_pool[:2]:
-            best_i = max(pos_idxs, key=lambda i: turn_scores[i])
-            try_add(valid_rows[best_i], '温', keys)
-            if (len(picks) - base_count) >= 3:
-                break
-
-    return picks
+    return _score_and_stratify(
+        valid_rows, map(_document, valid_rows),
+        q_stripped=q_stripped, current_window=current_window, keys=keys,
+        specific_keys=specific_keys, avg_len=avg_len, idf=idf,
+        period_sizes=period_sizes, picks=picks, try_add=try_add,
+    )
 
 
 def query_memory(
@@ -1015,7 +1044,7 @@ def query_memory(
     raw_dir: Path,
     current_session_id: str = '',
     include_non_normal: bool = False,
-    max_chars: int = 4500,
+    max_chars: int = cfg.CONTEXT_LIMIT,
 ) -> list:
     """Query SQLite turns with top-pinned decisions, FTS5 two-stage funnel, and Hot/Warm/Cold stratification."""
     q_stripped = (q or '').strip()
@@ -1055,10 +1084,6 @@ def query_memory(
     finally:
         conn.close()
 
-    seen_uids = set()
-    used_chars = 0
-    hot_turn_count = 0
-
     if not rows:
         return picks
 
@@ -1076,29 +1101,13 @@ def query_memory(
 
     is_recent = bool(RECENT_CUE_RE.search(q_stripped))
     q_terms = extract_terms(q_stripped, drop_stop=True)
-    keys = [k for k in q_terms.keys() if len(k) >= 2]
+    keys = [k for k in q_terms.keys() if len(k) >= cfg.MIN_TERM]
     specific_keys = [k for k in keys if k not in WEAK_GENERIC_TERMS]
 
-    def try_add(row: sqlite3.Row, level: str, active_keys: list) -> bool:
-        nonlocal used_chars, hot_turn_count
-        if row['turn_uid'] in seen_uids:
-            return False
-        prev_row = by_uid.get(row['prev_turn_uid']) if row['prev_turn_uid'] else None
-        is_primary_hot = level == '热' and hot_turn_count == 0
-        title, parts = _format_turn_context(
-            row, level, active_keys, q_stripped, prev_row, is_primary_hot=is_primary_hot
-        )
-        if not parts:
-            return False
-        size = len(title) + sum(len(a) + len(b) for a, b in parts)
-        if hot_turn_count > 0 and used_chars + size > max_chars:
-            return False
-        seen_uids.add(row['turn_uid'])
-        picks.append((title, parts))
-        used_chars += size
-        if level == '热':
-            hot_turn_count += 1
-        return True
+    def previous(row):
+        return by_uid.get(row['prev_turn_uid']) if row['prev_turn_uid'] else None
+
+    try_add = _make_add_turn(picks, q_stripped, max_chars, previous)
 
     if is_recent:
         recent_candidates = sorted(valid_rows, key=lambda r: (r['ts'], r['turn_seq']), reverse=True)
@@ -1119,119 +1128,22 @@ def query_memory(
     if not keys or not specific_keys:
         return picks
 
-    doc_terms = []
+    documents = [_document(row) for row in valid_rows]
     df = collections.Counter()
-    doc_lens = []
-    for r in valid_rows:
-        search_text = ' '.join(
-            part for part in (r['clue'], r['summary'], r['prompt_clean'], r['answer_clean']) if part
-        )
-        tc = extract_terms(search_text, drop_stop=True)
-        doc_terms.append(tc)
-        doc_lens.append(max(20, len(search_text)))
-        df.update(tc.keys())
+    for terms, _ in documents:
+        df.update(terms.keys())
 
     n_docs = len(valid_rows)
-    avg_len = sum(doc_lens) / max(1, n_docs)
-    idf_floor = 0.9 if n_docs < 5 else 0.0
-    idf = {t: max(idf_floor, math.log(1.0 + (n_docs - c + 0.5) / (c + 0.5))) for t, c in df.items()}
+    avg_len = sum(length for _, length in documents) / max(1, n_docs)
+    idf_floor = cfg.IDF_FLOOR if n_docs < cfg.SMALL_CORPUS else 0.0
+    idf = {t: max(idf_floor, _idf(n_docs, c)) for t, c in df.items()}
 
-    norm_q = normalize_text(q_stripped)
-    turn_scores = []
-    turn_hit_keys = []
-    for idx, r in enumerate(valid_rows):
-        tc = doc_terms[idx]
-        matched = [k for k in keys if k in tc]
-        if not matched:
-            turn_scores.append(0.0)
-            turn_hit_keys.append(set())
-            continue
-        matched_specific = [k for k in matched if k not in WEAK_GENERIC_TERMS]
-        score = 0.0
-        for k in matched:
-            tf = min(6, tc[k])
-            denom = tf + 1.2 * (0.45 + 0.55 * (doc_lens[idx] / avg_len))
-            weight = idf.get(k, 1.0) * (1.25 if k not in WEAK_GENERIC_TERMS else 0.55)
-            score += weight * (tf * 2.2) / denom
-        if r['clue']:
-            clue_terms = extract_terms(r['clue'], drop_stop=True)
-            clue_hits = sum(1 for k in matched if k in clue_terms)
-            if clue_hits:
-                score += 0.9 * clue_hits
-        if len(norm_q) >= 4 and norm_q in normalize_text(r['prompt_clean'] + ' ' + r['answer_clean']):
-            score += 3.5
-        if current_window and r['window_tag'] == current_window:
-            score *= 1.12
-
-        min_specific_needed = 1 if specific_keys else 0
-        if len(matched_specific) < min_specific_needed:
-            score = 0.0
-        elif (
-            len(specific_keys) >= 3
-            and len(matched_specific) == 1
-            and not any(len(k) >= 4 for k in matched_specific)
-        ):
-            if idf.get(matched_specific[0], 0.0) < 1.8:
-                score = 0.0
-
-        turn_scores.append(score)
-        turn_hit_keys.append(set(matched))
-
-    period_turns = collections.defaultdict(list)
-    for idx, r in enumerate(valid_rows):
-        period_turns[r['period_id']].append(idx)
-
-    hot_periods = []
-    warm_periods = []
-    for pid, idxs in period_turns.items():
-        pos_idxs = [i for i in idxs if turn_scores[i] > 0]
-        if not pos_idxs:
-            continue
-        best_turn_score = max(turn_scores[i] for i in pos_idxs)
-        p_score = sum(turn_scores[i] for i in pos_idxs) / math.sqrt(len(idxs))
-        union_hits = set().union(*(turn_hit_keys[i] for i in pos_idxs))
-        specific_hits = [k for k in union_hits if k not in WEAK_GENERIC_TERMS]
-        if best_turn_score < 1.35:
-            continue
-        is_hot = (
-            best_turn_score >= 3.2
-            or len(specific_hits) >= 2
-            or (len(specific_keys) == 1 and len(specific_hits) == 1 and best_turn_score >= 2.0)
-        )
-        entry = (p_score, best_turn_score, pid, pos_idxs)
-        if is_hot:
-            hot_periods.append(entry)
-        else:
-            warm_periods.append(entry)
-
-    hot_periods.sort(reverse=True)
-    warm_periods.sort(reverse=True)
-
-    base_count = len(picks)
-    hot_added = 0
-    for _, _, pid, pos_idxs in hot_periods[:2]:
-        ranked_turns = sorted(pos_idxs, key=lambda i: turn_scores[i], reverse=True)
-        if try_add(valid_rows[ranked_turns[0]], '热', keys):
-            hot_added += 1
-        if (
-            hot_added == 1
-            and len(ranked_turns) > 1
-            and turn_scores[ranked_turns[1]] >= 2.8
-            and (len(picks) - base_count) < 3
-        ):
-            try_add(valid_rows[ranked_turns[1]], '热', keys)
-        if (len(picks) - base_count) >= 3:
-            break
-
-    if (len(picks) - base_count) < 3:
-        warm_pool = warm_periods if warm_periods else hot_periods[2:]
-        for _, _, pid, pos_idxs in warm_pool[:2]:
-            best_i = max(pos_idxs, key=lambda i: turn_scores[i])
-            try_add(valid_rows[best_i], '温', keys)
-            if (len(picks) - base_count) >= 3:
-                break
-
-    return picks
+    return _score_and_stratify(
+        valid_rows, documents,
+        q_stripped=q_stripped, current_window=current_window, keys=keys,
+        specific_keys=specific_keys, avg_len=avg_len, idf=idf,
+        period_sizes={}, picks=picks, try_add=try_add,
+    )
 
 
 def format_injection(picks: list) -> str:
@@ -1244,19 +1156,66 @@ def format_injection(picks: list) -> str:
     )
 
 
+def build_chunks(docs):
+    """Prepare overlapping message spans, retaining offsets for Tk highlighting."""
+    chunks = []
+    df = collections.Counter()
+    for i, (_, body, _) in enumerate(docs):
+        for start in range(0, len(body), cfg.CHUNK_STEP):
+            part = body[start : start + cfg.CHUNK_SIZE]
+            if not part.strip():
+                continue
+            ts = extract_terms(part, drop_stop=False)
+            df.update(ts.keys())
+            chunks.append((i, start, part, ts))
+    return chunks, {t: _idf(len(chunks), n) for t, n in df.items()}
+
+
+def _rank_chunks(q: str, db, limit: int):
+    chunks, w = db
+    keys = extract_terms(q, drop_stop=False)
+    norm_q = normalize_text(q)
+    candidates = []
+    for i, start, s, t in chunks:
+        score = sum(
+            w[k] * t[k] * cfg.TF_SCALE / (t[k] + cfg.K1 * (cfg.LENGTH_BASE + cfg.LENGTH_WEIGHT * len(s) / cfg.CHUNK_NORMALIZER))
+            for k in keys
+            if k in t
+        )
+        if norm_q and norm_q in normalize_text(s):
+            score += cfg.UI_MATCH_BONUS
+        if score:
+            candidates.append((score, i, start, s))
+    candidates.sort(reverse=True)
+    out = []
+    seen = set()
+    for _, i, j, s in candidates:
+        if i in seen:
+            continue
+        seen.add(i)
+        out.append(('热' if len(out) < cfg.UI_HOT else '温', i, j, s))
+        if len(out) == limit:
+            break
+    return out
+
+
 def search_for_ui(
     q: str,
     raw_dir: Path,
     only_user: bool = False,
     include_non_normal: bool = False,
-    limit: int = 8,
+    limit: int = cfg.UI_LIMIT,
+    *,
+    chunk_index=None,
 ) -> list:
-    """Search turns using FTS5 coarse filtering for desktop GUI and Layer-1 index lookup."""
+    """Return message spans for a GUI snapshot, or turn dictionaries for CLI lookup."""
+    if chunk_index is not None:
+        return _rank_chunks(q, chunk_index, limit)
     q_stripped = (q or '').strip()
     if not q_stripped:
         return []
     sync_index(raw_dir)
-    keys = [k for k in extract_terms(q_stripped, drop_stop=True).keys() if len(k) >= 2]
+    keys = [k for k in extract_terms(q_stripped, drop_stop=True).keys() if len(k) >= cfg.MIN_TERM]
     if not keys:
         keys = [k for k in extract_terms(q_stripped, drop_stop=False).keys() if len(k) >= 1]
     if not keys:
@@ -1264,8 +1223,8 @@ def search_for_ui(
 
     conn = connect(raw_dir)
     try:
-        if not include_non_normal and _has_fts5(conn) and any(len(k) >= 2 for k in keys):
-            fts_keys = [k for k in keys if len(k) >= 2][:40]
+        if not include_non_normal and _has_fts5(conn) and any(len(k) >= cfg.MIN_TERM for k in keys):
+            fts_keys = [k for k in keys if len(k) >= cfg.MIN_TERM][:cfg.MATCH_TERMS]
             match_expr = ' OR '.join(_quote_fts_term(k) for k in fts_keys)
             rows = conn.execute(
                 """
@@ -1274,10 +1233,10 @@ def search_for_ui(
                 JOIN turns t ON t.turn_uid = turns_fts.turn_uid
                 WHERE turns_fts MATCH ?
                   AND t.category = 'normal'
-                ORDER BY bm25(turns_fts, 0.0, 2.0, 1.0, 1.2, 1.0) ASC
-                LIMIT 100
+                ORDER BY bm25(turns_fts, ?, ?, ?, ?, ?) ASC
+                LIMIT ?
                 """,
-                (match_expr,),
+                (match_expr, *cfg.UI_WEIGHTS, cfg.COARSE_LIMIT),
             ).fetchall()
         else:
             where = '' if include_non_normal else "WHERE category = 'normal'"
@@ -1301,19 +1260,19 @@ def search_for_ui(
         df.update(tc.keys())
 
     n_docs = len(rows)
-    idf = {t: math.log(1.0 + (n_docs - c + 0.5) / (c + 0.5)) for t, c in df.items()}
+    idf = {t: _idf(n_docs, c) for t, c in df.items()}
     norm_q = normalize_text(q_stripped)
 
     scored = []
     for idx, r in enumerate(rows):
         tc = doc_terms[idx]
         score = sum(
-            idf.get(k, 1.0) * min(6, tc[k]) * 2.2 / (min(6, tc[k]) + 1.2)
+            idf.get(k, 1.0) * min(cfg.TF_CAP, tc[k]) * cfg.TF_SCALE / (min(cfg.TF_CAP, tc[k]) + cfg.K1)
             for k in keys
             if k in tc
         )
-        if len(norm_q) >= 2 and norm_q in normalize_text(texts[idx] + ' ' + r['clue']):
-            score += 4.0
+        if len(norm_q) >= cfg.MIN_TERM and norm_q in normalize_text(texts[idx] + ' ' + r['clue']):
+            score += cfg.UI_MATCH_BONUS
         if score > 0:
             scored.append((score, idx))
     scored.sort(reverse=True)
@@ -1321,8 +1280,8 @@ def search_for_ui(
     results = []
     for rank_i, (score, idx) in enumerate(scored[:limit]):
         r = rows[idx]
-        level = '热' if rank_i < 3 else '温'
-        excerpt = _best_excerpt(texts[idx], keys, max_len=360)
+        level = '热' if rank_i < cfg.UI_HOT else '温'
+        excerpt = _best_excerpt(texts[idx], keys, max_len=cfg.EXCERPT)
         results.append(dict(level=level, score=score, row=dict(r), excerpt=excerpt))
     return results
 
@@ -1331,7 +1290,7 @@ def search_for_ui(
 # 3-Layer Progressive Disclosure Read-Only API (search -> timeline -> get)
 # ---------------------------------------------------------------------------
 
-def search_index(q: str, raw_dir: Path, limit: int = 10) -> list:
+def search_index(q: str, raw_dir: Path, limit: int = cfg.SEARCH_LIMIT) -> list:
     """Layer 1 (Index): lightweight FTS5 directory listing without dumping full text."""
     hits = search_for_ui(q, raw_dir, only_user=False, include_non_normal=False, limit=limit)
     out = []
@@ -1345,16 +1304,16 @@ def search_index(q: str, raw_dir: Path, limit: int = 10) -> list:
                 'window_tag': r['window_tag'],
                 'filename': r['filename'],
                 'answer_key': r['answer_key'],
-                'prompt_preview': r['prompt_clean'][:100],
+                'prompt_preview': r['prompt_clean'][:cfg.SEARCH_PROMPT],
                 'clue': r['clue'],
-                'summary': r['summary'] or h['excerpt'][:120],
+                'summary': r['summary'] or h['excerpt'][:cfg.SEARCH_SUMMARY],
                 'answer_chars': len(r['answer_clean']),
             }
         )
     return out
 
 
-def get_timeline(turn_uid: str, raw_dir: Path, before: int = 2, after: int = 2) -> list:
+def get_timeline(turn_uid: str, raw_dir: Path, before: int = cfg.TIMELINE_RADIUS, after: int = cfg.TIMELINE_RADIUS) -> list:
     """Layer 2 (Timeline): inspect chronological turns before & after an anchor turn_uid."""
     sync_index(raw_dir)
     conn = connect(raw_dir)
@@ -1384,8 +1343,8 @@ def get_timeline(turn_uid: str, raw_dir: Path, before: int = 2, after: int = 2) 
             'window_tag': r['window_tag'],
             'category': r['category'],
             'clue': r['clue'],
-            'prompt_preview': r['prompt_clean'][:160],
-            'summary_or_excerpt': r['summary'] or r['answer_clean'][:200],
+            'prompt_preview': r['prompt_clean'][:cfg.TIMELINE_PROMPT],
+            'summary_or_excerpt': r['summary'] or r['answer_clean'][:cfg.TIMELINE_ANSWER],
             'answer_chars': len(r['answer_clean']),
         }
         for r in rows
@@ -1454,10 +1413,10 @@ def _cli():
     sub = ap.add_subparsers(dest='cmd')
     p_s = sub.add_parser('search', help='Layer 1: compact FTS5 search index')
     p_s.add_argument('query')
-    p_s.add_argument('--limit', type=int, default=10)
+    p_s.add_argument('--limit', type=int, default=cfg.SEARCH_LIMIT)
     p_t = sub.add_parser('timeline', help='Layer 2: chronological timeline around a turn_uid')
     p_t.add_argument('turn_uid')
-    p_t.add_argument('--window', type=int, default=2)
+    p_t.add_argument('--window', type=int, default=cfg.TIMELINE_RADIUS)
     p_g = sub.add_parser('get', help='Layer 3: exact full content by turn_uid or filename + message_id')
     p_g.add_argument('ref')
     p_g.add_argument('message_id', nargs='?', default='')

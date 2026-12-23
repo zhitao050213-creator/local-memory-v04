@@ -35,6 +35,7 @@ local-memory-v04/
 ├── demo.py            # 30 秒一键演示（纯虚构毕业论文 A→B 替代 + C 待确认 + 安全拦截）
 ├── setup_hooks.py     # 一键为你的目标项目生成 Antigravity / Codex 钩子配置
 ├── src/
+│   ├── config.py      # 检索阈值、字符预算、重试间隔及 Tk 主题
 │   ├── paths.py       # 跨平台路径与文件锁（支持 macOS / Linux / Windows）
 │   ├── links.py       # 提问 ↔ 回复 ↔ 后续反馈双向关联链
 │   ├── store.py       # SQLite 增量索引、脱敏、去噪、语音纠偏、时期热温冷召回
@@ -137,7 +138,9 @@ MEMORY_DATA_DIR=/path/to/your-project/.local-memory \
 python3 src/memory_ui.py
 ```
 
-界面支持关键词/同义词检索、勾选显示测试与初始化记录、点击 **「查看决定账本」** 核对正式决定，以及手动复制高亮片段。
+V0.4.5 界面支持关键词/同义词检索、勾选显示测试与初始化记录、点击 **「查看决定账本」** 核对正式决定，以及手动复制高亮片段。
+
+桌面与命令行共用 `store.search_for_ui()`。桌面先筛选消息，再用 `build_chunks()` 生成带原文位置的分块索引，通过 `chunk_index` 传入，保留高亮和复制范围。命令行默认按完整问答检索，两种排序可能不同。自动召回的 FTS5 与全表路径共用 `_score_and_stratify()`，各自保留原有候选范围与词频统计。
 
 ---
 
